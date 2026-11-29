@@ -5,6 +5,9 @@ import ProtectedRoute from './components/ProtectedRoute';
 import MainLayout from './layouts/MainLayout';
 import LoginPage from './pages/LoginPage';
 import HomePage from './pages/HomePage';
+import LoaiVanBanPage from './pages/LoaiVanBanPage';
+import UsersPage from './pages/UsersPage';
+import AuditLogPage from './pages/AuditLogPage';
 import ModulePlaceholder from './pages/ModulePlaceholder';
 import ForbiddenPage from './pages/ForbiddenPage';
 import NotFoundPage from './pages/NotFoundPage';
@@ -15,7 +18,7 @@ export default function App() {
       <AuthProvider>
         <BrowserRouter>
           <Routes>
-            {/* Tuyến công khai và báo lỗi quyền */}
+            {/* Tuyến công khai và báo lỗi phân quyền */}
             <Route path="/login" element={<LoginPage />} />
             <Route path="/403" element={<ForbiddenPage />} />
 
@@ -57,37 +60,13 @@ export default function App() {
 
                 {/* Tuyến cho Quản trị viên và Nhân viên Văn thư */}
                 <Route element={<ProtectedRoute allowedRoles={['Admin', 'VanThu']} />}>
-                  <Route
-                    path="/loai-van-ban"
-                    element={
-                      <ModulePlaceholder
-                        title="Danh mục loại văn bản"
-                        description="Khu vực quản trị danh mục phân loại văn bản hành chính sẽ được mở khóa ở bản cập nhật kế tiếp."
-                      />
-                    }
-                  />
+                  <Route path="/loai-van-ban" element={<LoaiVanBanPage />} />
                 </Route>
 
                 {/* Tuyến riêng cho Quản trị viên */}
                 <Route element={<ProtectedRoute allowedRoles={['Admin']} />}>
-                  <Route
-                    path="/tai-khoan"
-                    element={
-                      <ModulePlaceholder
-                        title="Quản lý tài khoản"
-                        description="Khu vực cấp mới, cập nhật vai trò và quản trị tài khoản nội bộ sẽ được mở khóa ở bản cập nhật kế tiếp."
-                      />
-                    }
-                  />
-                  <Route
-                    path="/nhat-ky"
-                    element={
-                      <ModulePlaceholder
-                        title="Nhật ký hoạt động"
-                        description="Khu vực tra cứu và giám sát lịch sử thao tác hệ thống sẽ được mở khóa ở bản cập nhật kế tiếp."
-                      />
-                    }
-                  />
+                  <Route path="/tai-khoan" element={<UsersPage />} />
+                  <Route path="/nhat-ky" element={<AuditLogPage />} />
                 </Route>
               </Route>
             </Route>

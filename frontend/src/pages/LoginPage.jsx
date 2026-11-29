@@ -1,32 +1,51 @@
-import { useState } from 'react';
-import { Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { Eye, EyeOff } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { parseApiError } from '../api/axiosClient';
+
+const BLOCKED_REDIRECT_PATHS = ['/login', '/403'];
 
 export default function LoginPage() {
   const { isAuthenticated, login } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
+  const [searchParams] = useSearchParams();
 
   const [tenDangNhap, setTenDangNhap] = useState('');
   const [matKhau, setMatKhau] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [capsLockOn, setCapsLockOn] = useState(false);
 
   const [fieldErrors, setFieldErrors] = useState({});
   const [serverError, setServerError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
-  // Nếu đã đăng nhập sẵn thì chuyển thẳng vào hệ thống
+  const isSessionExpired = searchParams.get('expired') === '1';
+
+  useEffect(() => {
+    document.title = 'Đăng nhập — QLVB-OCR';
+  }, []);
+
+  // Nếu trước đó người dùng bị chặn ở /403 thì sau khi đăng nhập lại đưa về trang chủ /
+  const rawFromPath = location.state?.from?.pathname;
+  const safeRedirectPath =
+    rawFromPath && !BLOCKED_REDIRECT_PATHS.includes(rawFromPath) ? rawFromPath : '/';
+
   if (isAuthenticated) {
-    const redirectTo = location.state?.from?.pathname || '/';
-    return <Navigate to={redirectTo} replace />;
+    return <Navigate to={safeRedirectPath} replace />;
   }
+
+  const handleCapsLockCheck = (event) => {
+    if (typeof event.getModifierState === 'function') {
+      setCapsLockOn(event.getModifierState('CapsLock'));
+    }
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     setServerError('');
 
-    // Kiểm tra tối thiểu không bỏ trống phía Client (không áp Regex mật khẩu tại Login)
     const errors = {};
     if (!tenDangNhap.trim()) {
       errors.TenDangNhap = 'Vui lòng nhập tên đăng nhập.';
@@ -45,13 +64,10 @@ export default function LoginPage() {
 
     try {
       await login(tenDangNhap.trim(), matKhau);
-      const redirectTo = location.state?.from?.pathname || '/';
-      navigate(redirectTo, { replace: true });
+      navigate(safeRedirectPath, { replace: true });
     } catch (err) {
-      const apiMessage =
-        err.response?.data?.message ||
-        'Không thể kết nối tới máy chủ. Vui lòng kiểm tra Backend đang chạy.';
-      setServerError(apiMessage);
+      const parsed = parseApiError(err);
+      setServerError(parsed.message);
     } finally {
       setSubmitting(false);
     }
@@ -60,7 +76,6 @@ export default function LoginPage() {
   return (
     <div className="min-h-screen bg-[#FAF9F6] flex flex-col justify-center items-center px-4 py-12">
       <div className="w-full max-w-[400px] bg-white border border-stone-200 rounded-[4px] p-8">
-        {/* Phần tiêu đề hệ thống: thuần chữ sắc nét, không logo tròn nhựa */}
         <div className="mb-7 pb-5 border-b border-stone-200">
           <p className="font-mono text-xs font-medium uppercase tracking-wider text-[#14532D] mb-1.5">
             QLVB — OCR
@@ -73,7 +88,17 @@ export default function LoginPage() {
           </p>
         </div>
 
-        {/* Cảnh báo lỗi chung từ Backend (VD: 401 sai tài khoản/mật khẩu) */}
+        {/* Thông báo phiên hết hạn khi bị chuyển hướng từ Interceptor 401 */}
+        {isSessionExpired && !serverError && (
+          <div
+            role="status"
+            className="mb-5 px-3.5 py-2.5 bg-amber-50 border border-amber-200 rounded-[2px] text-xs font-medium text-amber-800"
+          >
+            Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại để tiếp tục làm việc.
+          </div>
+        )}
+
+        {/* Thông báo lỗi đăng nhập từ máy chủ (VD: 401 sai thông tin) */}
         {serverError && (
           <div
             role="alert"
@@ -84,7 +109,6 @@ export default function LoginPage() {
         )}
 
         <form onSubmit={handleSubmit} className="space-y-4" noValidate>
-          {/* Trường Tên đăng nhập */}
           <div>
             <label
               htmlFor="tenDangNhap"
@@ -118,7 +142,6 @@ export default function LoginPage() {
             )}
           </div>
 
-          {/* Trường Mật khẩu */}
           <div>
             <label
               htmlFor="matKhau"
@@ -132,6 +155,8 @@ export default function LoginPage() {
                 type={showPassword ? 'text' : 'password'}
                 autoComplete="current-password"
                 value={matKhau}
+                onKeyDown={handleCapsLockCheck}
+                onKeyUp={handleCapsLockCheck}
                 onChange={(e) => {
                   setMatKhau(e.target.value);
                   if (fieldErrors.MatKhau) {
@@ -145,12 +170,11 @@ export default function LoginPage() {
                     : 'border-stone-300 focus:border-[#14532D] focus:ring-[#14532D]'
                 }`}
               />
-              {/* Icon-only utility: được phép theo mục 4.3 của Design System */}
               <button
                 type="button"
                 onClick={() => setShowPassword((prev) => !prev)}
                 aria-label={showPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
-                className="absolute right-0 top-0 h-9 w-9 flex items-center justify-center text-stone-500 hover:text-stone-800 transition-colors"
+                className="absolute right-0 top-0 h-9 w-9 flex items-center justify-center text-stone-500 hover:text-stone-800 transition-colors cursor-pointer"
               >
                 {showPassword ? (
                   <EyeOff className="w-4 h-4" strokeWidth={1.5} />
@@ -164,16 +188,20 @@ export default function LoginPage() {
                 {fieldErrors.MatKhau}
               </p>
             )}
+            {capsLockOn && !fieldErrors.MatKhau && (
+              <p className="text-xs font-medium text-amber-800 mt-1">
+                Phím Caps Lock đang bật.
+              </p>
+            )}
           </div>
 
-          {/* Nút hành động chính: 100% chữ thuần túy, góc 2px, xanh rừng thông */}
           <div className="pt-2">
             <button
               type="submit"
               disabled={submitting}
               className="w-full h-9 px-4 bg-[#14532D] hover:bg-[#166534] text-white text-sm font-medium rounded-[2px] border border-[#14532D] transition-colors duration-150 disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
             >
-              {submitting ? 'Đang xác thực...' : 'Đăng nhập'}
+              {submitting ? 'Đang đăng nhập...' : 'Đăng nhập'}
             </button>
           </div>
         </form>

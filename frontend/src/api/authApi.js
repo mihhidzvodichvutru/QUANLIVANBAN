@@ -1,19 +1,19 @@
 import axiosClient from './axiosClient';
 
 const authApi = {
-  // POST /api/auth/login
+  // Đăng nhập hệ thống
   login(credentials) {
     return axiosClient.post('/auth/login', credentials);
   },
 
-  // GET /api/auth/me
+  // Lấy thông tin tài khoản theo JWT hiện tại
   getMe() {
     return axiosClient.get('/auth/me');
   },
 
-  // GET /api/auth/admin-test (kiểm thử thông mạch RBAC 200 / 403)
-  testAdminAccess() {
-    return axiosClient.get('/auth/admin-test');
+  // Tự đổi mật khẩu cá nhân (áp dụng cho cả Admin, VanThu, CanBo)
+  changePassword(payload) {
+    return axiosClient.patch('/users/change-password', payload);
   },
 };
 

@@ -8,7 +8,7 @@ export default function ProtectedRoute({ allowedRoles }) {
   if (initializing) {
     return (
       <div className="min-h-screen bg-[#FAF9F6] flex items-center justify-center">
-        <p className="text-sm text-stone-600">Đang xác thực phiên làm việc...</p>
+        <p className="text-sm text-stone-600">Đang tải phiên làm việc...</p>
       </div>
     );
   }

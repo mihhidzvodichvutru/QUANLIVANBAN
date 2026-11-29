@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import authApi from '../api/authApi';
 import { TOKEN_STORAGE_KEY } from '../api/axiosClient';
 
@@ -8,38 +8,59 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [initializing, setInitializing] = useState(true);
 
-  // Khôi phục phiên đăng nhập từ Token mỗi khi tải lại trang (F5)
-  useEffect(() => {
-    const restoreSession = async () => {
-      const token = localStorage.getItem(TOKEN_STORAGE_KEY);
-      if (!token) {
-        setInitializing(false);
-        return;
-      }
+  // Hàm gọi /api/auth/me để lấy lại hồ sơ tài khoản từ Token đang lưu
+  const fetchCurrentUser = useCallback(async () => {
+    const token = localStorage.getItem(TOKEN_STORAGE_KEY);
+    if (!token) {
+      setUser(null);
+      return;
+    }
 
-      try {
-        const res = await authApi.getMe();
-        const userData = res.data?.user || res.data?.data || res.data;
-        setUser(userData);
-      } catch {
-        localStorage.removeItem(TOKEN_STORAGE_KEY);
+    try {
+      const res = await authApi.getMe();
+      const userData = res.data?.user || res.data?.data || res.data;
+      setUser(userData);
+    } catch {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+      setUser(null);
+    }
+  }, []);
+
+  // Chạy 1 lần duy nhất khi mở ứng dụng hoặc bấm F5
+  useEffect(() => {
+    let active = true;
+    const init = async () => {
+      await fetchCurrentUser();
+      if (active) setInitializing(false);
+    };
+    init();
+    return () => {
+      active = false;
+    };
+  }, [fetchCurrentUser]);
+
+  // Đồng bộ trạng thái Đăng nhập / Đăng xuất theo thời gian thực giữa các tab trình duyệt
+  useEffect(() => {
+    const handleStorageChange = (event) => {
+      if (event.key !== TOKEN_STORAGE_KEY) return;
+      if (!event.newValue) {
         setUser(null);
-      } finally {
-        setInitializing(false);
+      } else {
+        fetchCurrentUser();
       }
     };
 
-    restoreSession();
-  }, []);
+    window.addEventListener('storage', handleStorageChange);
+    return () => window.removeEventListener('storage', handleStorageChange);
+  }, [fetchCurrentUser]);
 
-  // Hàm đăng nhập: gọi API, lưu JWT và cập nhật state người dùng
   const login = async (TenDangNhap, MatKhau) => {
     const res = await authApi.login({ TenDangNhap, MatKhau });
     const token = res.data?.token || res.data?.data?.token;
     const userData = res.data?.user || res.data?.data?.user;
 
     if (!token || !userData) {
-      throw new Error('Phản hồi từ máy chủ không đầy đủ thông tin xác thực.');
+      throw new Error('Phản hồi xác thực không hợp lệ.');
     }
 
     localStorage.setItem(TOKEN_STORAGE_KEY, token);
@@ -47,7 +68,6 @@ export function AuthProvider({ children }) {
     return userData;
   };
 
-  // Hàm đăng xuất: xóa sạch Token và phiên cục bộ
   const logout = () => {
     localStorage.removeItem(TOKEN_STORAGE_KEY);
     setUser(null);

@@ -5,6 +5,7 @@ import ProtectedRoute from './components/ProtectedRoute';
 import MainLayout from './layouts/MainLayout';
 import LoginPage from './pages/LoginPage';
 import HomePage from './pages/HomePage';
+import TraCuuVanBanPage from './pages/TraCuuVanBanPage';
 import LoaiVanBanPage from './pages/LoaiVanBanPage';
 import UsersPage from './pages/UsersPage';
 import AuditLogPage from './pages/AuditLogPage';
@@ -26,15 +27,7 @@ export default function App() {
             <Route element={<ProtectedRoute allowedRoles={['Admin', 'VanThu', 'CanBo']} />}>
               <Route element={<MainLayout />}>
                 <Route path="/" element={<HomePage />} />
-                <Route
-                  path="/tra-cuu"
-                  element={
-                    <ModulePlaceholder
-                      title="Tra cứu văn bản"
-                      description="Chức năng tìm kiếm, lọc và khai thác toàn văn bản hành chính đang được hoàn thiện và sẽ sớm kích hoạt."
-                    />
-                  }
-                />
+                <Route path="/tra-cuu" element={<TraCuuVanBanPage />} />
 
                 {/* Tuyến riêng cho Nhân viên Văn thư */}
                 <Route element={<ProtectedRoute allowedRoles={['VanThu']} />}>

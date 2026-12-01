@@ -2,17 +2,33 @@ const express = require('express');
 const router = express.Router();
 const vanBanController = require('../controllers/vanBan.controller');
 const { verifyToken, authorizeRoles } = require('../middlewares/auth.middleware');
-const { uploadDocumentMiddleware } = require('../middlewares/upload.middleware');
+const {
+  uploadDocumentMiddleware,
+  uploadBatchDocumentsMiddleware,
+} = require('../middlewares/upload.middleware');
 const {
   validateListVanBanQuery,
   validateCreateVanBan,
   validateUpdateVanBan,
 } = require('../validators/vanBan.validator');
 
-// Bắt buộc có JWT hợp lệ cho toàn bộ phân hệ Văn bản
 router.use(verifyToken);
 
-// Nhóm Tra cứu & Khai thác (Admin, VanThu, CanBo)
+// [Chặng 3A] Tiếp nhận lô tệp & Hàng đợi OCR (BẮT BUỘC đặt TRƯỚC /:id, chỉ dành cho VanThu)
+router.post(
+  '/upload',
+  authorizeRoles('VanThu'),
+  uploadBatchDocumentsMiddleware,
+  vanBanController.uploadBatchVanBan
+);
+
+router.get(
+  '/hang-doi',
+  authorizeRoles('VanThu'),
+  vanBanController.getHangDoiOcr
+);
+
+// [Chặng 2C] Nhóm Tra cứu & Khai thác (Admin, VanThu, CanBo)
 router.get(
   '/',
   authorizeRoles('Admin', 'VanThu', 'CanBo'),
@@ -32,7 +48,7 @@ router.get(
   vanBanController.getVanBanById
 );
 
-// Nhóm Quản lý hồ sơ văn bản (chỉ Nhân viên Văn thư)
+// [Chặng 2C] Nhóm Quản lý hồ sơ văn bản (chỉ VanThu)
 router.post(
   '/',
   authorizeRoles('VanThu'),

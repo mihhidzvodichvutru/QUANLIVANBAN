@@ -7,8 +7,11 @@ const loaiVanBanRoutes = require('./routes/loaiVanBan.routes');
 const userRoutes = require('./routes/user.routes');
 const auditLogRoutes = require('./routes/auditLog.routes');
 const vanBanRoutes = require('./routes/vanBan.routes');
-
+// 3A **
+const { startOcrWorker, stopOcrWorker } = require('./workers/ocr.worker');
+const { closeOcrQueue } = require('./queues/ocr.queue');
 const app = express();
+// **
 
 // Cho phép Frontend đọc tiêu đề Content-Disposition khi tải tệp gốc từ /api/van-ban/:id/download
 app.use(
@@ -76,3 +79,31 @@ const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => {
   console.log(`Server đang chạy tại http://localhost:${PORT}`);
 });
+//3A
+const server = app.listen(PORT, () => {
+  console.log(`Server đang chạy tại http://localhost:${PORT}`);
+  startOcrWorker();
+});
+
+let isShuttingDown = false;
+async function gracefulShutdown(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`\n[Server] Nhận tín hiệu ${signal}, đang đóng kết nối an toàn...`);
+
+  server.close(async () => {
+    try {
+      await stopOcrWorker();
+      await closeOcrQueue();
+      await pool.end();
+      console.log('[Server] Đã đóng Worker, Redis Queue và MySQL Pool an toàn.');
+      process.exit(0);
+    } catch (err) {
+      console.error('[Server] Lỗi khi đóng kết nối:', err.message);
+      process.exit(1);
+    }
+  });
+}
+
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));

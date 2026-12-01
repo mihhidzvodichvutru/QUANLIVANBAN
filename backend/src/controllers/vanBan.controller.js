@@ -2,8 +2,15 @@ const crypto = require('crypto');
 const path = require('path');
 const pool = require('../config/db');
 const { uploadDocumentFile, deleteDocumentFileByUrl } = require('../config/cloudinary');
-const { cleanupTempFile } = require('../middlewares/upload.middleware');
+// const { cleanupTempFile } = require('../middlewares/upload.middleware');
+const {
+  decodeOriginalFilename,
+  cleanupTempFile,
+  cleanupTempFiles,
+} = require('../middlewares/upload.middleware');
+const { enqueueOcrJob } = require('../queues/ocr.queue');
 const { logActivity } = require('../services/auditLog.service');
+
 
 /**
  * Dựng chuỗi truy vấn an toàn cho MySQL FULLTEXT IN BOOLEAN MODE.
@@ -632,6 +639,236 @@ exports.deleteVanBan = async (req, res) => {
     return res.status(500).json({
       status: 'ERROR',
       message: 'Lỗi máy chủ khi xóa hồ sơ văn bản.',
+    });
+  }
+};
+
+//Phần 3A
+const OCR_QUEUE_STATUSES = [
+  'Đang chờ OCR',
+  'Đang xử lý',
+  'Chờ hậu kiểm',
+  'Lỗi',
+];
+
+/**
+ * POST /api/van-ban/upload
+ * [Chặng 3A] Nhân viên Văn thư tải lên lô 1–10 tệp (PDF/PNG/JPG),
+ * đẩy Cloudinary, tạo bản ghi 'Đang chờ OCR', đẩy BullMQ và trả HTTP 202 Accepted.
+ */
+exports.uploadBatchVanBan = async (req, res) => {
+  const files = req.files || [];
+  if (files.length === 0) {
+    return res.status(400).json({
+      status: 'ERROR',
+      message: 'Dữ liệu đầu vào không hợp lệ.',
+      errors: [{ field: 'files', message: 'Vui lòng chọn ít nhất 1 tệp để tải lên.' }],
+    });
+  }
+
+  const uploadedUrls = [];
+  const createdRecords = [];
+  const jobsToEnqueue = [];
+
+  try {
+    // 1. Upload Cloudinary & INSERT bản ghi trạng thái 'Đang chờ OCR'
+    for (const file of files) {
+      const tenTepGoc =
+        file.originalNameUtf8 || decodeOriginalFilename(file.originalname || 'van-ban');
+
+      const uploadResult = await uploadDocumentFile(file.path);
+      uploadedUrls.push(uploadResult.secureUrl);
+
+      const maVanBan = crypto.randomUUID();
+      await pool.query(
+        `
+          INSERT INTO VanBan (
+            MaVanBan, SoKyHieu, NgayBanHanh, CoQuanBanHanh,
+            TrichYeu, NoiDungFullText, DuongDanTep, TenTepGoc,
+            TrangThaiXuLy, DoTinCayOCR, ThongBaoLoi, MaLoai, MaNguoiDungTao
+          )
+          VALUES (?, NULL, NULL, NULL, NULL, NULL, ?, ?, 'Đang chờ OCR', NULL, NULL, NULL, ?)
+        `,
+        [maVanBan, uploadResult.secureUrl, tenTepGoc, req.user.MaNguoiDung]
+      );
+
+      jobsToEnqueue.push({
+        maVanBan,
+        fileUrl: uploadResult.secureUrl,
+        mimeType: file.mimetype,
+        tenTepGoc,
+      });
+
+      createdRecords.push({
+        MaVanBan: maVanBan,
+        TenTepGoc: tenTepGoc,
+        DuongDanTep: uploadResult.secureUrl,
+        TrangThaiXuLy: 'Đang chờ OCR',
+      });
+    }
+
+    // 2. Đẩy toàn bộ job vào hàng đợi BullMQ sau khi toàn lô đã lưu an toàn vào DB
+    for (const jobPayload of jobsToEnqueue) {
+      await enqueueOcrJob(jobPayload);
+    }
+
+    // 3. Ghi Audit Log Fail-safe (Chặng 2B)
+    const summaryNames = createdRecords
+      .map((item) => item.TenTepGoc)
+      .join(', ')
+      .slice(0, 180);
+    await logActivity(
+      req.user.MaNguoiDung,
+      `Tải lên ${createdRecords.length} tệp số hóa OCR: ${summaryNames}`,
+      'Thành công'
+    );
+
+    return res.status(202).json({
+      status: 'OK',
+      message: `Đã tiếp nhận ${createdRecords.length} tệp và đưa vào hàng đợi xử lý OCR.`,
+      data: createdRecords,
+    });
+  } catch (error) {
+    // Rollback toàn bộ tệp đã đẩy Cloudinary & bản ghi DB nếu lỗi giữa chừng
+    await Promise.all(uploadedUrls.map((url) => deleteDocumentFileByUrl(url)));
+    if (createdRecords.length > 0) {
+      const ids = createdRecords.map((r) => r.MaVanBan);
+      await pool
+        .query('DELETE FROM VanBan WHERE MaVanBan IN (?)', [ids])
+        .catch((rbErr) =>
+          console.error('[uploadBatchVanBan Rollback DB Error]:', rbErr.message)
+        );
+    }
+
+    console.error('[uploadBatchVanBan Error]:', error);
+    return res.status(500).json({
+      status: 'ERROR',
+      message: 'Lỗi máy chủ khi tiếp nhận tệp vào hàng đợi OCR.',
+    });
+  } finally {
+    // Stateless: Luôn xóa sạch tệp tạm trong backend/uploads/tmp/
+    await cleanupTempFiles(files);
+  }
+};
+
+/**
+ * GET /api/van-ban/hang-doi
+ * [Chặng 3A] Lấy danh sách hồ sơ hàng đợi OCR (mặc định 4 trạng thái chưa lưu trữ,
+ * hỗ trợ ?status=..., ?page=1, ?limit=20) kèm bộ đếm tổng hợp counts theo từng trạng thái.
+ */
+exports.getHangDoiOcr = async (req, res) => {
+  try {
+    const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+    const rawPage = req.query.page !== undefined ? Number(req.query.page) : 1;
+    const rawLimit = req.query.limit !== undefined ? Number(req.query.limit) : 20;
+
+    const errors = [];
+    if (rawStatus && !OCR_QUEUE_STATUSES.includes(rawStatus)) {
+      errors.push({
+        field: 'status',
+        message: `Trạng thái lọc phải thuộc: ${OCR_QUEUE_STATUSES.join(', ')}.`,
+      });
+    }
+    if (!Number.isInteger(rawPage) || rawPage < 1) {
+      errors.push({ field: 'page', message: 'Tham số page phải là số nguyên >= 1.' });
+    }
+    if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 100) {
+      errors.push({ field: 'limit', message: 'Tham số limit phải là số nguyên từ 1 đến 100.' });
+    }
+
+    if (errors.length > 0) {
+      return res.status(400).json({
+        status: 'ERROR',
+        message: 'Tham số truy vấn không hợp lệ.',
+        errors,
+      });
+    }
+
+    const page = rawPage;
+    const limit = rawLimit;
+    const offset = (page - 1) * limit;
+
+    // 1. Lấy bộ đếm tổng hợp cho cả 4 trạng thái hàng đợi
+    const [countRows] = await pool.query(
+      `
+        SELECT TrangThaiXuLy, COUNT(*) AS total
+        FROM VanBan
+        WHERE TrangThaiXuLy IN (?)
+        GROUP BY TrangThaiXuLy
+      `,
+      [OCR_QUEUE_STATUSES]
+    );
+
+    const counts = {
+      total: 0,
+      'Đang chờ OCR': 0,
+      'Đang xử lý': 0,
+      'Chờ hậu kiểm': 0,
+      'Lỗi': 0,
+    };
+
+    for (const row of countRows) {
+      if (Object.prototype.hasOwnProperty.call(counts, row.TrangThaiXuLy)) {
+        counts[row.TrangThaiXuLy] = Number(row.total) || 0;
+        counts.total += Number(row.total) || 0;
+      }
+    }
+
+    // 2. Truy vấn danh sách theo trạng thái lọc (mặc định cả 4 trạng thái)
+    const whereSql = rawStatus ? 'WHERE vb.TrangThaiXuLy = ?' : 'WHERE vb.TrangThaiXuLy IN (?)';
+    const whereParams = rawStatus ? [rawStatus] : [OCR_QUEUE_STATUSES];
+
+    const [[totalFilteredRow]] = await pool.query(
+      `SELECT COUNT(*) AS totalItems FROM VanBan vb ${whereSql}`,
+      whereParams
+    );
+    const totalItems = Number(totalFilteredRow?.totalItems) || 0;
+    const totalPages = totalItems === 0 ? 0 : Math.ceil(totalItems / limit);
+
+    const [rows] = await pool.query(
+      `
+        SELECT
+          vb.MaVanBan,
+          vb.TenTepGoc,
+          vb.SoKyHieu,
+          vb.NgayBanHanh,
+          vb.CoQuanBanHanh,
+          vb.TrichYeu,
+          vb.DuongDanTep,
+          vb.TrangThaiXuLy,
+          vb.DoTinCayOCR,
+          vb.ThongBaoLoi,
+          vb.MaLoai,
+          lvb.TenLoaiVanBan,
+          vb.MaNguoiDungTao,
+          nd.HoTen AS NguoiTao,
+          vb.NgayTao
+        FROM VanBan vb
+        LEFT JOIN LoaiVanBan lvb ON vb.MaLoai = lvb.MaLoai
+        LEFT JOIN NguoiDung nd ON vb.MaNguoiDungTao = nd.MaNguoiDung
+        ${whereSql}
+        ORDER BY vb.NgayTao DESC
+        LIMIT ? OFFSET ?
+      `,
+      [...whereParams, limit, offset]
+    );
+
+    return res.status(200).json({
+      status: 'OK',
+      data: rows,
+      counts,
+      pagination: {
+        page,
+        limit,
+        totalItems,
+        totalPages,
+      },
+    });
+  } catch (error) {
+    console.error('[getHangDoiOcr Error]:', error);
+    return res.status(500).json({
+      status: 'ERROR',
+      message: 'Lỗi máy chủ khi tải danh sách hàng đợi OCR.',
     });
   }
 };

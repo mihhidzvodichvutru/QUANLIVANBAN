@@ -2,19 +2,20 @@ const crypto = require('crypto');
 const path = require('path');
 const pool = require('../config/db');
 const { uploadDocumentFile, deleteDocumentFileByUrl } = require('../config/cloudinary');
-// const { cleanupTempFile } = require('../middlewares/upload.middleware');
 const {
   decodeOriginalFilename,
   cleanupTempFile,
   cleanupTempFiles,
 } = require('../middlewares/upload.middleware');
-const { enqueueOcrJob } = require('../queues/ocr.queue');
+const { enqueueOcrJob, isOcrQueueReady } = require('../queues/ocr.queue');
 const { logActivity } = require('../services/auditLog.service');
 
+const OCR_QUEUE_STATUSES = ['Đang chờ OCR', 'Đang xử lý', 'Chờ hậu kiểm', 'Lỗi'];
 
 /**
  * Dựng chuỗi truy vấn an toàn cho MySQL FULLTEXT IN BOOLEAN MODE.
- * Loại bỏ các toán tử đặc biệt tránh lỗi cú pháp SQL và gắn tiền tố +...* cho từng từ khóa.
+ * Chỉ đưa các từ >= 3 ký tự vào FULLTEXT (khớp innodb_ft_min_token_size = 3 mặc định của MySQL 8);
+ * cụm từ ngắn tiếng Việt 2 ký tự được nhánh LIKE hỗ trợ song song.
  */
 function buildBooleanFullTextQuery(rawKeyword) {
   const cleaned = rawKeyword
@@ -26,7 +27,7 @@ function buildBooleanFullTextQuery(rawKeyword) {
 
   const tokens = cleaned
     .split(' ')
-    .filter((token) => token.length >= 2)
+    .filter((token) => token.length >= 3)
     .slice(0, 10);
 
   if (tokens.length === 0) return '';
@@ -34,11 +35,24 @@ function buildBooleanFullTextQuery(rawKeyword) {
 }
 
 /**
+ * Cắt an toàn tên tệp gốc xuống tối đa 255 ký tự (khớp VARCHAR(255)) nhưng vẫn giữ nguyên phần mở rộng.
+ */
+function truncateFileName(fileName, maxLength = 255) {
+  const clean = String(fileName || '').trim();
+  if (!clean) return 'van-ban';
+  if (clean.length <= maxLength) return clean;
+
+  const ext = path.extname(clean);
+  const baseLimit = Math.max(1, maxLength - ext.length);
+  return `${clean.slice(0, baseLimit)}${ext}`;
+}
+
+/**
  * Tạo cặp tên tệp tải về (ASCII an toàn cho HTTP header + UTF-8 có dấu theo chuẩn RFC 5987).
  * Tránh lỗi ERR_INVALID_CHAR của Node.js khi SoKyHieu chứa chữ tiếng Việt như "NĐ-CP".
  */
-function buildDownloadFileNames(soKyHieu, secureUrl, contentType = '') {
-  const rawBase = String(soKyHieu || 'van-ban')
+function buildDownloadFileNames(baseLabel, secureUrl, contentType = '') {
+  const rawBase = String(baseLabel || 'van-ban')
     .replace(/[\\/:*?"<>|\s]+/g, '_')
     .replace(/_+/g, '_')
     .replace(/^_|_$/g, '');
@@ -119,14 +133,14 @@ exports.getVanBans = async (req, res) => {
         selectScoreParams.push(booleanQuery);
 
         whereClauses.push(
-          '(MATCH(vb.SoKyHieu, vb.TrichYeu, vb.NoiDungFullText) AGAINST(? IN BOOLEAN MODE) OR vb.SoKyHieu LIKE ? OR vb.TrichYeu LIKE ? OR vb.CoQuanBanHanh LIKE ?)'
+          '(MATCH(vb.SoKyHieu, vb.TrichYeu, vb.NoiDungFullText) AGAINST(? IN BOOLEAN MODE) OR vb.SoKyHieu LIKE ? OR vb.TrichYeu LIKE ? OR vb.CoQuanBanHanh LIKE ? OR vb.NoiDungFullText LIKE ?)'
         );
-        filterParams.push(booleanQuery, likePattern, likePattern, likePattern);
+        filterParams.push(booleanQuery, likePattern, likePattern, likePattern, likePattern);
       } else {
         whereClauses.push(
-          '(vb.SoKyHieu LIKE ? OR vb.TrichYeu LIKE ? OR vb.CoQuanBanHanh LIKE ?)'
+          '(vb.SoKyHieu LIKE ? OR vb.TrichYeu LIKE ? OR vb.CoQuanBanHanh LIKE ? OR vb.NoiDungFullText LIKE ?)'
         );
-        filterParams.push(likePattern, likePattern, likePattern);
+        filterParams.push(likePattern, likePattern, likePattern, likePattern);
       }
     }
 
@@ -154,7 +168,9 @@ exports.getVanBans = async (req, res) => {
         vb.TrichYeu,
         LEFT(vb.NoiDungFullText, 240) AS TrichDoan,
         vb.DuongDanTep,
+        vb.TenTepGoc,
         vb.TrangThaiXuLy,
+        vb.DoTinCayOCR,
         vb.ThongBaoLoi,
         vb.MaLoai,
         lvb.TenLoaiVanBan,
@@ -215,7 +231,9 @@ exports.getVanBanById = async (req, res) => {
         vb.TrichYeu,
         vb.NoiDungFullText,
         vb.DuongDanTep,
+        vb.TenTepGoc,
         vb.TrangThaiXuLy,
+        vb.DoTinCayOCR,
         vb.ThongBaoLoi,
         vb.MaLoai,
         lvb.TenLoaiVanBan,
@@ -268,7 +286,7 @@ exports.downloadVanBanFile = async (req, res) => {
   try {
     const { id } = req.params;
     const [rows] = await pool.query(
-      'SELECT MaVanBan, SoKyHieu, DuongDanTep, TrangThaiXuLy FROM VanBan WHERE MaVanBan = ?',
+      'SELECT MaVanBan, SoKyHieu, TenTepGoc, DuongDanTep, TrangThaiXuLy FROM VanBan WHERE MaVanBan = ?',
       [id]
     );
 
@@ -303,8 +321,10 @@ exports.downloadVanBanFile = async (req, res) => {
     }
 
     const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
+    const baseLabel =
+      doc.SoKyHieu || (doc.TenTepGoc ? path.parse(doc.TenTepGoc).name : 'van-ban');
     const { asciiFileName, utf8FileName } = buildDownloadFileNames(
-      doc.SoKyHieu,
+      baseLabel,
       doc.DuongDanTep,
       contentType
     );
@@ -384,16 +404,20 @@ exports.createVanBan = async (req, res) => {
     const uploadResult = await uploadDocumentFile(req.file.path);
     uploadedSecureUrl = uploadResult.secureUrl;
 
+    const rawOriginalName =
+      req.file.originalNameUtf8 || decodeOriginalFilename(req.file.originalname || 'van-ban');
+    const tenTepGoc = truncateFileName(rawOriginalName, 255);
+
     // 4. Lưu bản ghi vào bảng VanBan (cột MaNguoiDungTao)
     const maVanBan = crypto.randomUUID();
     await pool.query(
       `
       INSERT INTO VanBan (
         MaVanBan, SoKyHieu, NgayBanHanh, CoQuanBanHanh,
-        TrichYeu, NoiDungFullText, DuongDanTep, TrangThaiXuLy,
-        ThongBaoLoi, MaLoai, MaNguoiDungTao
+        TrichYeu, NoiDungFullText, DuongDanTep, TenTepGoc,
+        TrangThaiXuLy, DoTinCayOCR, ThongBaoLoi, MaLoai, MaNguoiDungTao
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
       `,
       [
         maVanBan,
@@ -403,6 +427,7 @@ exports.createVanBan = async (req, res) => {
         TrichYeu,
         NoiDungFullText,
         uploadedSecureUrl,
+        tenTepGoc,
         TrangThaiXuLy,
         MaLoai,
         req.user.MaNguoiDung,
@@ -425,7 +450,9 @@ exports.createVanBan = async (req, res) => {
         vb.TrichYeu,
         vb.NoiDungFullText,
         vb.DuongDanTep,
+        vb.TenTepGoc,
         vb.TrangThaiXuLy,
+        vb.DoTinCayOCR,
         vb.ThongBaoLoi,
         vb.MaLoai,
         lvb.TenLoaiVanBan,
@@ -445,7 +472,6 @@ exports.createVanBan = async (req, res) => {
       data: createdRows[0],
     });
   } catch (error) {
-    // Rollback tệp trên Cloudinary nếu lưu CSDL thất bại
     if (uploadedSecureUrl) {
       await deleteDocumentFileByUrl(uploadedSecureUrl);
     }
@@ -455,7 +481,6 @@ exports.createVanBan = async (req, res) => {
       message: 'Lỗi máy chủ khi tạo hồ sơ văn bản.',
     });
   } finally {
-    // Luôn dọn tệp tạm cục bộ
     await cleanupTempFile(req.file?.path);
   }
 };
@@ -473,7 +498,7 @@ exports.updateVanBan = async (req, res) => {
 
     // 1. Kiểm tra văn bản tồn tại
     const [existingRows] = await pool.query(
-      'SELECT MaVanBan, SoKyHieu, DuongDanTep FROM VanBan WHERE MaVanBan = ?',
+      'SELECT MaVanBan, SoKyHieu, TenTepGoc, DuongDanTep FROM VanBan WHERE MaVanBan = ?',
       [id]
     );
     if (existingRows.length === 0) {
@@ -508,7 +533,7 @@ exports.updateVanBan = async (req, res) => {
       if (dupRows.length > 0) {
         await logActivity(
           req.user.MaNguoiDung,
-          `Cập nhật văn bản ${existingDoc.SoKyHieu || id} thất bại do trùng số ký hiệu: ${updates.SoKyHieu}`,
+          `Cập nhật văn bản ${existingDoc.SoKyHieu || existingDoc.TenTepGoc || id} thất bại do trùng số ký hiệu: ${updates.SoKyHieu}`,
           'Thất bại'
         );
         return res.status(409).json({
@@ -523,11 +548,15 @@ exports.updateVanBan = async (req, res) => {
       updates.ThongBaoLoi = null;
     }
 
-    // 4. Nếu có tệp thay thế, đẩy lên Cloudinary
+    // 4. Nếu có tệp thay thế, đẩy lên Cloudinary và cập nhật TenTepGoc
     if (req.file) {
       const uploadResult = await uploadDocumentFile(req.file.path);
       newUploadedUrl = uploadResult.secureUrl;
       updates.DuongDanTep = newUploadedUrl;
+
+      const rawOriginalName =
+        req.file.originalNameUtf8 || decodeOriginalFilename(req.file.originalname || 'van-ban');
+      updates.TenTepGoc = truncateFileName(rawOriginalName, 255);
     }
 
     const setClauses = [];
@@ -543,15 +572,14 @@ exports.updateVanBan = async (req, res) => {
       params
     );
 
-    // Xóa tệp cũ trên Cloudinary nếu đã thay thế thành công
     if (newUploadedUrl && existingDoc.DuongDanTep && existingDoc.DuongDanTep !== newUploadedUrl) {
       await deleteDocumentFileByUrl(existingDoc.DuongDanTep);
     }
 
-    const updatedSoKyHieu = updates.SoKyHieu || existingDoc.SoKyHieu || id;
+    const updatedLabel = updates.SoKyHieu || existingDoc.SoKyHieu || existingDoc.TenTepGoc || id;
     await logActivity(
       req.user.MaNguoiDung,
-      `Cập nhật văn bản: ${updatedSoKyHieu}`,
+      `Cập nhật văn bản: ${updatedLabel}`,
       'Thành công'
     );
 
@@ -565,7 +593,9 @@ exports.updateVanBan = async (req, res) => {
         vb.TrichYeu,
         vb.NoiDungFullText,
         vb.DuongDanTep,
+        vb.TenTepGoc,
         vb.TrangThaiXuLy,
+        vb.DoTinCayOCR,
         vb.ThongBaoLoi,
         vb.MaLoai,
         lvb.TenLoaiVanBan,
@@ -607,7 +637,7 @@ exports.deleteVanBan = async (req, res) => {
     const { id } = req.params;
 
     const [rows] = await pool.query(
-      'SELECT MaVanBan, SoKyHieu, DuongDanTep FROM VanBan WHERE MaVanBan = ?',
+      'SELECT MaVanBan, SoKyHieu, TenTepGoc, DuongDanTep FROM VanBan WHERE MaVanBan = ?',
       [id]
     );
     if (rows.length === 0) {
@@ -624,9 +654,10 @@ exports.deleteVanBan = async (req, res) => {
       await deleteDocumentFileByUrl(target.DuongDanTep);
     }
 
+    const displayLabel = target.SoKyHieu || target.TenTepGoc || target.MaVanBan;
     await logActivity(
       req.user.MaNguoiDung,
-      `Xóa văn bản: ${target.SoKyHieu || target.MaVanBan}`,
+      `Xóa văn bản: ${displayLabel}`,
       'Thành công'
     );
 
@@ -643,18 +674,10 @@ exports.deleteVanBan = async (req, res) => {
   }
 };
 
-//Phần 3A
-const OCR_QUEUE_STATUSES = [
-  'Đang chờ OCR',
-  'Đang xử lý',
-  'Chờ hậu kiểm',
-  'Lỗi',
-];
-
 /**
  * POST /api/van-ban/upload
- * [Chặng 3A] Nhân viên Văn thư tải lên lô 1–10 tệp (PDF/PNG/JPG),
- * đẩy Cloudinary, tạo bản ghi 'Đang chờ OCR', đẩy BullMQ và trả HTTP 202 Accepted.
+ * [Chặng 3A] Tiếp nhận đồng thời 1–10 tệp (PDF/PNG/JPG <= 15MB), đẩy Cloudinary,
+ * tạo bản ghi 'Đang chờ OCR', xếp vào hàng đợi BullMQ và trả ngay HTTP 202 Accepted.
  */
 exports.uploadBatchVanBan = async (req, res) => {
   const files = req.files || [];
@@ -671,10 +694,24 @@ exports.uploadBatchVanBan = async (req, res) => {
   const jobsToEnqueue = [];
 
   try {
+    // 0. Kiểm tra sớm kết nối Redis tránh treo request và tránh upload rác lên Cloudinary
+    if (!isOcrQueueReady()) {
+      await logActivity(
+        req.user.MaNguoiDung,
+        `Tải lên ${files.length} tệp số hóa thất bại (hàng đợi Redis tạm gián đoạn)`,
+        'Thất bại'
+      );
+      return res.status(503).json({
+        status: 'ERROR',
+        message: 'Hệ thống hàng đợi xử lý OCR đang tạm gián đoạn. Vui lòng thử lại sau.',
+      });
+    }
+
     // 1. Upload Cloudinary & INSERT bản ghi trạng thái 'Đang chờ OCR'
     for (const file of files) {
-      const tenTepGoc =
+      const rawOriginalName =
         file.originalNameUtf8 || decodeOriginalFilename(file.originalname || 'van-ban');
+      const tenTepGoc = truncateFileName(rawOriginalName, 255);
 
       const uploadResult = await uploadDocumentFile(file.path);
       uploadedUrls.push(uploadResult.secureUrl);
@@ -682,12 +719,12 @@ exports.uploadBatchVanBan = async (req, res) => {
       const maVanBan = crypto.randomUUID();
       await pool.query(
         `
-          INSERT INTO VanBan (
-            MaVanBan, SoKyHieu, NgayBanHanh, CoQuanBanHanh,
-            TrichYeu, NoiDungFullText, DuongDanTep, TenTepGoc,
-            TrangThaiXuLy, DoTinCayOCR, ThongBaoLoi, MaLoai, MaNguoiDungTao
-          )
-          VALUES (?, NULL, NULL, NULL, NULL, NULL, ?, ?, 'Đang chờ OCR', NULL, NULL, NULL, ?)
+        INSERT INTO VanBan (
+          MaVanBan, SoKyHieu, NgayBanHanh, CoQuanBanHanh,
+          TrichYeu, NoiDungFullText, DuongDanTep, TenTepGoc,
+          TrangThaiXuLy, DoTinCayOCR, ThongBaoLoi, MaLoai, MaNguoiDungTao
+        )
+        VALUES (?, NULL, NULL, NULL, NULL, NULL, ?, ?, 'Đang chờ OCR', NULL, NULL, NULL, ?)
         `,
         [maVanBan, uploadResult.secureUrl, tenTepGoc, req.user.MaNguoiDung]
       );
@@ -712,7 +749,7 @@ exports.uploadBatchVanBan = async (req, res) => {
       await enqueueOcrJob(jobPayload);
     }
 
-    // 3. Ghi Audit Log Fail-safe (Chặng 2B)
+    // 3. Ghi Audit Log Fail-safe
     const summaryNames = createdRecords
       .map((item) => item.TenTepGoc)
       .join(', ')
@@ -739,6 +776,12 @@ exports.uploadBatchVanBan = async (req, res) => {
           console.error('[uploadBatchVanBan Rollback DB Error]:', rbErr.message)
         );
     }
+
+    await logActivity(
+      req.user.MaNguoiDung,
+      `Tải lên lô tệp số hóa thất bại: ${error.message}`.slice(0, 250),
+      'Thất bại'
+    );
 
     console.error('[uploadBatchVanBan Error]:', error);
     return res.status(500).json({
@@ -791,10 +834,10 @@ exports.getHangDoiOcr = async (req, res) => {
     // 1. Lấy bộ đếm tổng hợp cho cả 4 trạng thái hàng đợi
     const [countRows] = await pool.query(
       `
-        SELECT TrangThaiXuLy, COUNT(*) AS total
-        FROM VanBan
-        WHERE TrangThaiXuLy IN (?)
-        GROUP BY TrangThaiXuLy
+      SELECT TrangThaiXuLy, COUNT(*) AS total
+      FROM VanBan
+      WHERE TrangThaiXuLy IN (?)
+      GROUP BY TrangThaiXuLy
       `,
       [OCR_QUEUE_STATUSES]
     );
@@ -804,7 +847,7 @@ exports.getHangDoiOcr = async (req, res) => {
       'Đang chờ OCR': 0,
       'Đang xử lý': 0,
       'Chờ hậu kiểm': 0,
-      'Lỗi': 0,
+      Lỗi: 0,
     };
 
     for (const row of countRows) {
@@ -827,28 +870,29 @@ exports.getHangDoiOcr = async (req, res) => {
 
     const [rows] = await pool.query(
       `
-        SELECT
-          vb.MaVanBan,
-          vb.TenTepGoc,
-          vb.SoKyHieu,
-          vb.NgayBanHanh,
-          vb.CoQuanBanHanh,
-          vb.TrichYeu,
-          vb.DuongDanTep,
-          vb.TrangThaiXuLy,
-          vb.DoTinCayOCR,
-          vb.ThongBaoLoi,
-          vb.MaLoai,
-          lvb.TenLoaiVanBan,
-          vb.MaNguoiDungTao,
-          nd.HoTen AS NguoiTao,
-          vb.NgayTao
-        FROM VanBan vb
-        LEFT JOIN LoaiVanBan lvb ON vb.MaLoai = lvb.MaLoai
-        LEFT JOIN NguoiDung nd ON vb.MaNguoiDungTao = nd.MaNguoiDung
-        ${whereSql}
-        ORDER BY vb.NgayTao DESC
-        LIMIT ? OFFSET ?
+      SELECT
+        vb.MaVanBan,
+        vb.TenTepGoc,
+        vb.SoKyHieu,
+        DATE_FORMAT(vb.NgayBanHanh, '%Y-%m-%d') AS NgayBanHanh,
+        vb.CoQuanBanHanh,
+        vb.TrichYeu,
+        vb.DuongDanTep,
+        vb.TrangThaiXuLy,
+        vb.DoTinCayOCR,
+        vb.ThongBaoLoi,
+        vb.MaLoai,
+        lvb.TenLoaiVanBan,
+        vb.MaNguoiDungTao,
+        nd.HoTen AS TenNguoiTao,
+        vb.NgayTao,
+        vb.NgayCapNhat
+      FROM VanBan vb
+      LEFT JOIN LoaiVanBan lvb ON vb.MaLoai = lvb.MaLoai
+      LEFT JOIN NguoiDung nd ON vb.MaNguoiDungTao = nd.MaNguoiDung
+      ${whereSql}
+      ORDER BY vb.NgayTao DESC
+      LIMIT ? OFFSET ?
       `,
       [...whereParams, limit, offset]
     );

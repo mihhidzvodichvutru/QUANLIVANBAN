@@ -26,7 +26,7 @@ const vanBanApi = {
     return axiosClient.get(`/van-ban/${id}`);
   },
 
-  // POST /api/van-ban (multipart/form-data)
+  // POST /api/van-ban (multipart/form-data - tạo đơn lẻ thủ công 2C)
   create(formData) {
     return axiosClient.post('/van-ban', formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
@@ -34,7 +34,7 @@ const vanBanApi = {
     });
   },
 
-  // PUT /api/van-ban/:id (multipart/form-data)
+  // PUT /api/van-ban/:id (multipart/form-data - cập nhật hồ sơ 2C)
   update(id, formData) {
     return axiosClient.put(`/van-ban/${id}`, formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
@@ -53,6 +53,23 @@ const vanBanApi = {
       responseType: 'blob',
       timeout: 60000,
     });
+  },
+
+  // [Chặng 3A] POST /api/van-ban/upload (multipart/form-data, key "files", tối đa 10 tệp)
+  uploadBatch(formData, onUploadProgress) {
+    return axiosClient.post('/van-ban/upload', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 120000,
+      onUploadProgress,
+    });
+  },
+
+  // [Chặng 3A] GET /api/van-ban/hang-doi?status=...&page=1&limit=20
+  getHangDoi({ status = '', page = 1, limit = 20 } = {}) {
+    const params = { page, limit };
+    if (status) params.status = status;
+
+    return axiosClient.get('/van-ban/hang-doi', { params });
   },
 };
 

@@ -23,6 +23,14 @@ ocrQueue.on('error', (err) => {
 });
 
 /**
+ * Kiểm tra kết nối Redis của hàng đợi OCR đã sẵn sàng chưa.
+ * Dùng để trả HTTP 503 tức thì thay vì treo request khi Redis tạm ngưng.
+ */
+function isOcrQueueReady() {
+  return Boolean(queueConnection && queueConnection.status === 'ready');
+}
+
+/**
  * Đẩy một tác vụ xử lý OCR bất đồng bộ vào hàng đợi Redis.
  */
 async function enqueueOcrJob({ maVanBan, fileUrl, mimeType, tenTepGoc }) {
@@ -41,6 +49,7 @@ async function closeOcrQueue() {
 module.exports = {
   OCR_QUEUE_NAME,
   ocrQueue,
+  isOcrQueueReady,
   enqueueOcrJob,
   closeOcrQueue,
 };

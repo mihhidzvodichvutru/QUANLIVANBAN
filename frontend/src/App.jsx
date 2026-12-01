@@ -6,6 +6,7 @@ import MainLayout from './layouts/MainLayout';
 import LoginPage from './pages/LoginPage';
 import HomePage from './pages/HomePage';
 import TraCuuVanBanPage from './pages/TraCuuVanBanPage';
+import SoHoaPage from './pages/SoHoaPage';
 import LoaiVanBanPage from './pages/LoaiVanBanPage';
 import UsersPage from './pages/UsersPage';
 import AuditLogPage from './pages/AuditLogPage';
@@ -31,15 +32,7 @@ export default function App() {
 
                 {/* Tuyến riêng cho Nhân viên Văn thư */}
                 <Route element={<ProtectedRoute allowedRoles={['VanThu']} />}>
-                  <Route
-                    path="/so-hoa"
-                    element={
-                      <ModulePlaceholder
-                        title="Số hóa & Tải tệp OCR"
-                        description="Chức năng tiếp nhận tệp văn bản gốc và tự động bóc tách thông tin đang được hoàn thiện và sẽ sớm kích hoạt."
-                      />
-                    }
-                  />
+                  <Route path="/so-hoa" element={<SoHoaPage />} />
                   <Route
                     path="/hau-kiem"
                     element={

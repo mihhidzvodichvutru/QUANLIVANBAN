@@ -7,11 +7,10 @@ const loaiVanBanRoutes = require('./routes/loaiVanBan.routes');
 const userRoutes = require('./routes/user.routes');
 const auditLogRoutes = require('./routes/auditLog.routes');
 const vanBanRoutes = require('./routes/vanBan.routes');
-// 3A **
 const { startOcrWorker, stopOcrWorker } = require('./workers/ocr.worker');
 const { closeOcrQueue } = require('./queues/ocr.queue');
+
 const app = express();
-// **
 
 // Cho phép Frontend đọc tiêu đề Content-Disposition khi tải tệp gốc từ /api/van-ban/:id/download
 app.use(
@@ -48,7 +47,7 @@ app.use('/api/loai-van-ban', loaiVanBanRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/nhat-ky', auditLogRoutes);
 
-// Gắn nhóm API Hồ sơ Văn bản, Cloudinary & Tìm kiếm toàn văn
+// Gắn nhóm API Hồ sơ Văn bản, Cloudinary, Tìm kiếm toàn văn & Hàng đợi OCR
 app.use('/api/van-ban', vanBanRoutes);
 
 // Bắt mọi tuyến API không tồn tại (404 JSON chuẩn)
@@ -76,26 +75,22 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => {
-  console.log(`Server đang chạy tại http://localhost:${PORT}`);
-});
-//3A
 const server = app.listen(PORT, () => {
-  console.log(`Server đang chạy tại http://localhost:${PORT}`);
-  startOcrWorker();
-});
+  console.log(`Server đang chạy tại http://localhost:${PORT}`); startOcrWorker(); });  let isShuttingDown = false;  async function gracefulShutdown(signal) { if (isShuttingDown) return; isShuttingDown = true; console.log(`\n[Server] Nhận tín hiệu ${signal}, đang đóng kết nối an toàn...`);
 
-let isShuttingDown = false;
-async function gracefulShutdown(signal) {
-  if (isShuttingDown) return;
-  isShuttingDown = true;
-  console.log(`\n[Server] Nhận tín hiệu ${signal}, đang đóng kết nối an toàn...`);
+  // Tránh treo vô hạn nếu còn kết nối HTTP keep-alive từ trình duyệt
+  const forceExitTimer = setTimeout(() => {
+    console.error('[Server] Quá thời gian đóng kết nối, buộc dừng tiến trình.');
+    process.exit(1);
+  }, 10000);
+  forceExitTimer.unref();
 
   server.close(async () => {
     try {
       await stopOcrWorker();
       await closeOcrQueue();
       await pool.end();
+      clearTimeout(forceExitTimer);
       console.log('[Server] Đã đóng Worker, Redis Queue và MySQL Pool an toàn.');
       process.exit(0);
     } catch (err) {

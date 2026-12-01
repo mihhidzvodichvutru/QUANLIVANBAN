@@ -10,6 +10,7 @@ const {
   validateListVanBanQuery,
   validateCreateVanBan,
   validateUpdateVanBan,
+  validateHauKiemVanBan,
 } = require('../validators/vanBan.validator');
 
 router.use(verifyToken);
@@ -26,6 +27,26 @@ router.get(
   '/hang-doi',
   authorizeRoles('VanThu'),
   vanBanController.getHangDoiOcr
+);
+
+// [Chặng 3C] Hậu kiểm hồ sơ & Quét lại OCR (chỉ dành cho VanThu)
+router.get(
+  '/:id/hau-kiem',
+  authorizeRoles('VanThu'),
+  vanBanController.getHauKiemById
+);
+
+router.put(
+  '/:id/hau-kiem',
+  authorizeRoles('VanThu'),
+  validateHauKiemVanBan,
+  vanBanController.hauKiemVanBan
+);
+
+router.post(
+  '/:id/retry-ocr',
+  authorizeRoles('VanThu'),
+  vanBanController.retryOcr
 );
 
 // [Chặng 2C] Nhóm Tra cứu & Khai thác (Admin, VanThu, CanBo)

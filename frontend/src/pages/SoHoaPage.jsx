@@ -12,6 +12,7 @@ const MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024; // 15 MB
 const ALLOWED_MIME_TYPES = new Set(['application/pdf', 'image/png', 'image/jpeg']);
 const ALLOWED_EXTENSIONS = ['.pdf', '.png', '.jpg', '.jpeg'];
 const POLL_INTERVAL_MS = 3500;
+const LOW_CONFIDENCE_THRESHOLD = 80;
 const LIMIT_OPTIONS = [10, 20, 50];
 
 const STATUS_TABS = [
@@ -47,6 +48,13 @@ function formatDateTime(value) {
   )}:${pad(d.getMinutes())}`;
 }
 
+function formatIsoDate(isoDate) {
+  if (!isoDate) return '';
+  const parts = String(isoDate).split('-');
+  if (parts.length !== 3) return isoDate;
+  return `${parts[2]}/${parts[1]}/${parts[0]}`;
+}
+
 function isAllowedFile(file) {
   if (!file) return false;
   const lowerName = (file.name || '').toLowerCase();
@@ -57,6 +65,37 @@ function isAllowedFile(file) {
 
 function buildFileKey(file) {
   return `${file.name}_${file.size}_${file.lastModified}`;
+}
+
+function renderConfidenceBadge(rawValue) {
+  if (rawValue === null || rawValue === undefined || rawValue === '') {
+    return <span className="font-mono text-xs text-stone-400">—</span>;
+  }
+
+  const score = Number(rawValue);
+  if (!Number.isFinite(score)) {
+    return <span className="font-mono text-xs text-stone-400">—</span>;
+  }
+
+  const isLow = score < LOW_CONFIDENCE_THRESHOLD;
+  return (
+    <div className="inline-flex flex-col items-start gap-0.5">
+      <span
+        className={`inline-flex items-center font-mono text-xs font-medium px-2 py-0.5 border rounded-[2px] whitespace-nowrap ${
+          isLow
+            ? 'bg-amber-50 text-amber-800 border-amber-200'
+            : 'bg-[#F0FDF4] text-[#166534] border-green-200'
+        }`}
+      >
+        {score.toFixed(1)}%
+      </span>
+      {isLow && (
+        <span className="text-[11px] text-amber-800 whitespace-nowrap">
+          Cần rà soát kỹ
+        </span>
+      )}
+    </div>
+  );
 }
 
 export default function SoHoaPage() {
@@ -290,7 +329,6 @@ export default function SoHoaPage() {
         fileInputRef.current.value = '';
       }
 
-      // Quay về trang 1 của danh sách tổng hợp để theo dõi ngay các tệp vừa gửi
       if (query.status !== '' || query.page !== 1) {
         setQuery((prev) => ({ ...prev, status: '', page: 1 }));
       } else {
@@ -339,7 +377,6 @@ export default function SoHoaPage() {
       toast.success(`Đã xóa "${label}" khỏi hàng đợi số hóa.`);
       setDeletingItem(null);
 
-      // Nếu xóa dòng cuối cùng của trang hiện tại (> 1) thì lùi về trang trước
       if (items.length === 1 && query.page > 1) {
         setQuery((prev) => ({ ...prev, page: prev.page - 1 }));
       } else {
@@ -369,7 +406,7 @@ export default function SoHoaPage() {
             Số hóa & Tải tệp OCR
           </h1>
           <p className="text-sm text-stone-600 mt-1">
-            Tải lên đồng thời nhiều tệp văn bản gốc (PDF, PNG, JPG/JPEG) vào hàng đợi xử lý bất đồng bộ và theo dõi trạng thái theo thời gian thực.
+            Tải lên đồng thời nhiều tệp văn bản gốc (PDF, PNG, JPG/JPEG) vào hàng đợi xử lý AI OCR và theo dõi độ tin cậy nhận dạng theo thời gian thực.
           </p>
         </div>
       </div>
@@ -693,15 +730,15 @@ export default function SoHoaPage() {
                 <thead>
                   <tr className="bg-stone-100 border-b border-stone-200">
                     <th className="py-3 px-4 text-xs font-semibold uppercase tracking-wider text-stone-600">
-                      Tệp văn bản gốc
+                      Tệp văn bản & Siêu dữ liệu nháp
                     </th>
-                    <th className="py-3 px-4 w-40 text-xs font-semibold uppercase tracking-wider text-stone-600">
+                    <th className="py-3 px-4 w-36 text-xs font-semibold uppercase tracking-wider text-stone-600">
                       Trạng thái
                     </th>
-                    <th className="py-3 px-4 w-44 text-xs font-semibold uppercase tracking-wider text-stone-600">
-                      Người tải lên
+                    <th className="py-3 px-4 w-32 text-xs font-semibold uppercase tracking-wider text-stone-600">
+                      Độ tin cậy
                     </th>
-                    <th className="py-3 px-4 w-40 text-xs font-semibold uppercase tracking-wider text-stone-600">
+                    <th className="py-3 px-4 w-36 text-xs font-semibold uppercase tracking-wider text-stone-600">
                       Thời gian tạo
                     </th>
                     <th className="py-3 px-4 w-44 text-right text-xs font-semibold uppercase tracking-wider text-stone-600">
@@ -724,14 +761,23 @@ export default function SoHoaPage() {
                           {item.TenTepGoc || item.SoKyHieu || 'Tệp văn bản không tên'}
                         </button>
 
-                        {item.SoKyHieu && (
-                          <p className="font-mono text-xs text-stone-500 mt-0.5">
-                            Số hiệu: {item.SoKyHieu}
-                          </p>
+                        {(item.SoKyHieu || item.NgayBanHanh) && (
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-1 text-xs text-stone-600">
+                            {item.SoKyHieu && (
+                              <span className="font-mono text-stone-800">
+                                Số hiệu: {item.SoKyHieu}
+                              </span>
+                            )}
+                            {item.NgayBanHanh && (
+                              <span className="font-mono text-stone-500">
+                                Ngày BH: {formatIsoDate(item.NgayBanHanh)}
+                              </span>
+                            )}
+                          </div>
                         )}
 
                         {item.TrangThaiXuLy === 'Lỗi' && item.ThongBaoLoi && (
-                          <p className="text-xs font-medium text-[#991B1B] mt-1">
+                          <p className="text-xs font-medium text-[#991B1B] mt-1 break-words">
                             Lý do lỗi: {item.ThongBaoLoi}
                           </p>
                         )}
@@ -741,8 +787,8 @@ export default function SoHoaPage() {
                         <StatusBadge status={item.TrangThaiXuLy} />
                       </td>
 
-                      <td className="py-3 px-4 align-top text-stone-700 whitespace-nowrap">
-                        {item.TenNguoiTao || '—'}
+                      <td className="py-3 px-4 align-top whitespace-nowrap">
+                        {renderConfidenceBadge(item.DoTinCayOCR)}
                       </td>
 
                       <td className="py-3 px-4 align-top font-mono text-xs text-stone-600 whitespace-nowrap">
@@ -836,7 +882,7 @@ export default function SoHoaPage() {
         )}
       </section>
 
-      {/* Hộp thoại Xem chi tiết & Xem trước bản gốc Cloudinary (tái sử dụng từ 2C) */}
+      {/* Hộp thoại Xem chi tiết & Xem trước bản gốc Cloudinary */}
       <VanBanDetailModal
         vanBanId={detailId}
         isOpen={Boolean(detailId)}

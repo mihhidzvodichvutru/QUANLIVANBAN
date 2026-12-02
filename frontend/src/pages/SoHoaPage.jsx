@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { FileText, RefreshCw, Upload, X } from 'lucide-react';
 import vanBanApi from '../api/vanBanApi';
 import { parseApiError } from '../api/axiosClient';
@@ -127,7 +128,8 @@ export default function SoHoaPage() {
   const [loadError, setLoadError] = useState('');
   const [lastSyncedAt, setLastSyncedAt] = useState(0);
 
-  // Hộp thoại Xem chi tiết & Xác nhận xóa
+  // Trạng thái Quét lại OCR, Xem chi tiết & Xác nhận xóa
+  const [retryingId, setRetryingId] = useState(null);
   const [detailId, setDetailId] = useState(null);
   const [deletingItem, setDeletingItem] = useState(null);
   const [deleting, setDeleting] = useState(false);
@@ -194,8 +196,7 @@ export default function SoHoaPage() {
       ['Đang chờ OCR', 'Đang xử lý'].includes(item.TrangThaiXuLy)
     );
 
-  // Polling an toàn: dùng setTimeout nối tiếp sau khi lượt trước hoàn tất,
-  // tự dừng ngay khi không còn job đang chạy hoặc có lỗi tải, và dọn sạch khi rời trang.
+  // Polling an toàn: tự dừng ngay khi không còn job đang chạy và dọn sạch khi rời trang
   useEffect(() => {
     if (loading || loadError || !hasActiveJobs) return undefined;
 
@@ -351,6 +352,25 @@ export default function SoHoaPage() {
     }
   };
 
+  const handleRetryOcr = async (item) => {
+    if (retryingId) return;
+    setRetryingId(item.MaVanBan);
+    try {
+      const res = await vanBanApi.retryOcr(item.MaVanBan);
+      toast.success(
+        res.data?.message || 'Đã đưa hồ sơ trở lại hàng đợi nhận dạng OCR.'
+      );
+      await fetchHangDoi(query, { silent: false });
+    } catch (err) {
+      const parsed = parseApiError(err, 'Không thể gửi yêu cầu quét lại OCR.');
+      toast.error(parsed.message);
+    } finally {
+      if (isMountedRef.current) {
+        setRetryingId(null);
+      }
+    }
+  };
+
   const handleStatusTabChange = (statusKey) => {
     if (statusKey === query.status) return;
     setQuery((prev) => ({ ...prev, status: statusKey, page: 1 }));
@@ -406,9 +426,21 @@ export default function SoHoaPage() {
             Số hóa & Tải tệp OCR
           </h1>
           <p className="text-sm text-stone-600 mt-1">
-            Tải lên đồng thời nhiều tệp văn bản gốc (PDF, PNG, JPG/JPEG) vào hàng đợi xử lý AI OCR và theo dõi độ tin cậy nhận dạng theo thời gian thực.
+            Tải lên đồng thời nhiều tệp văn bản gốc (PDF, PNG, JPG/JPEG) vào hàng đợi xử lý AI OCR và chuyển thẳng sang hậu kiểm sau khi hoàn tất.
           </p>
         </div>
+
+        {(counts['Chờ hậu kiểm'] || 0) > 0 && (
+          <Link
+            to="/hau-kiem"
+            className="h-9 px-4 bg-[#14532D] hover:bg-[#166534] text-white text-sm font-medium rounded-[2px] border border-[#14532D] transition-colors inline-flex items-center gap-2"
+          >
+            <span>Mở danh sách hậu kiểm</span>
+            <span className="font-mono text-xs px-1.5 py-0 bg-white/20 rounded-[2px]">
+              {counts['Chờ hậu kiểm']}
+            </span>
+          </Link>
+        )}
       </div>
 
       {/* KHỐI 1: VÙNG TIẾP NHẬN ĐA TỆP */}
@@ -608,7 +640,6 @@ export default function SoHoaPage() {
 
       {/* KHỐI 2: BẢNG THEO DÕI HÀNG ĐỢI SỐ HÓA & POLLING TỰ DỪNG */}
       <section className="bg-white border border-stone-200 rounded-[4px] overflow-hidden">
-        {/* Thanh tiêu đề & lọc trạng thái bằng bộ đếm counts từ Backend */}
         <div className="p-4 border-b border-stone-200 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2.5">
@@ -660,7 +691,6 @@ export default function SoHoaPage() {
             </div>
           </div>
 
-          {/* Các thẻ lọc nhanh theo trạng thái hàng đợi */}
           <div className="flex flex-wrap items-center gap-1.5">
             {STATUS_TABS.map((tab) => {
               const isActive = query.status === tab.key;
@@ -741,95 +771,111 @@ export default function SoHoaPage() {
                     <th className="py-3 px-4 w-36 text-xs font-semibold uppercase tracking-wider text-stone-600">
                       Thời gian tạo
                     </th>
-                    <th className="py-3 px-4 w-44 text-right text-xs font-semibold uppercase tracking-wider text-stone-600">
+                    <th className="py-3 px-4 w-56 text-right text-xs font-semibold uppercase tracking-wider text-stone-600">
                       Thao tác
                     </th>
                   </tr>
                 </thead>
                 <tbody>
-                  {items.map((item) => (
-                    <tr
-                      key={item.MaVanBan}
-                      className="border-b border-stone-200 last:border-b-0 hover:bg-stone-50 transition-colors"
-                    >
-                      <td className="py-3 px-4 align-top">
-                        <button
-                          type="button"
-                          onClick={() => setDetailId(item.MaVanBan)}
-                          className="text-left font-medium text-stone-900 hover:text-[#14532D] break-words cursor-pointer"
-                        >
-                          {item.TenTepGoc || item.SoKyHieu || 'Tệp văn bản không tên'}
-                        </button>
+                  {items.map((item) => {
+                    const readyForReview = ['Chờ hậu kiểm', 'Lỗi'].includes(
+                      item.TrangThaiXuLy
+                    );
+                    const isRetrying = retryingId === item.MaVanBan;
 
-                        {(item.SoKyHieu || item.NgayBanHanh) && (
-                          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-1 text-xs text-stone-600">
-                            {item.SoKyHieu && (
-                              <span className="font-mono text-stone-800">
-                                Số hiệu: {item.SoKyHieu}
-                              </span>
-                            )}
-                            {item.NgayBanHanh && (
-                              <span className="font-mono text-stone-500">
-                                Ngày BH: {formatIsoDate(item.NgayBanHanh)}
-                              </span>
-                            )}
-                          </div>
-                        )}
-
-                        {item.TrangThaiXuLy === 'Lỗi' && item.ThongBaoLoi && (
-                          <p className="text-xs font-medium text-[#991B1B] mt-1 break-words">
-                            Lý do lỗi: {item.ThongBaoLoi}
-                          </p>
-                        )}
-                      </td>
-
-                      <td className="py-3 px-4 align-top whitespace-nowrap">
-                        <StatusBadge status={item.TrangThaiXuLy} />
-                      </td>
-
-                      <td className="py-3 px-4 align-top whitespace-nowrap">
-                        {renderConfidenceBadge(item.DoTinCayOCR)}
-                      </td>
-
-                      <td className="py-3 px-4 align-top font-mono text-xs text-stone-600 whitespace-nowrap">
-                        {formatDateTime(item.NgayTao)}
-                      </td>
-
-                      <td className="py-3 px-4 align-top text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1">
+                    return (
+                      <tr
+                        key={item.MaVanBan}
+                        className="border-b border-stone-200 last:border-b-0 hover:bg-stone-50 transition-colors"
+                      >
+                        <td className="py-3 px-4 align-top">
                           <button
                             type="button"
                             onClick={() => setDetailId(item.MaVanBan)}
-                            className="h-8 px-2 bg-transparent hover:bg-stone-100 text-[#14532D] text-sm font-medium rounded-[2px] transition-colors cursor-pointer"
+                            className="text-left font-medium text-stone-900 hover:text-[#14532D] break-words cursor-pointer"
                           >
-                            Xem
+                            {item.TenTepGoc || item.SoKyHieu || 'Tệp văn bản không tên'}
                           </button>
 
-                          {item.DuongDanTep && (
-                            <a
-                              href={item.DuongDanTep}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="h-8 px-2 bg-transparent hover:bg-stone-100 text-stone-700 text-sm font-medium rounded-[2px] transition-colors inline-flex items-center"
-                            >
-                              Bản gốc
-                            </a>
+                          {(item.SoKyHieu || item.NgayBanHanh) && (
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-1 text-xs text-stone-600">
+                              {item.SoKyHieu && (
+                                <span className="font-mono text-stone-800">
+                                  Số hiệu: {item.SoKyHieu}
+                                </span>
+                              )}
+                              {item.NgayBanHanh && (
+                                <span className="font-mono text-stone-500">
+                                  Ngày BH: {formatIsoDate(item.NgayBanHanh)}
+                                </span>
+                              )}
+                            </div>
                           )}
 
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setDeletingItem(item);
-                              setDeleteError('');
-                            }}
-                            className="h-8 px-2 bg-transparent hover:bg-red-50 text-[#991B1B] text-sm font-medium rounded-[2px] transition-colors cursor-pointer"
-                          >
-                            Xóa
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                          {item.TrangThaiXuLy === 'Lỗi' && item.ThongBaoLoi && (
+                            <p className="text-xs font-medium text-[#991B1B] mt-1 break-words">
+                              Lý do lỗi: {item.ThongBaoLoi}
+                            </p>
+                          )}
+                        </td>
+
+                        <td className="py-3 px-4 align-top whitespace-nowrap">
+                          <StatusBadge status={item.TrangThaiXuLy} />
+                        </td>
+
+                        <td className="py-3 px-4 align-top whitespace-nowrap">
+                          {renderConfidenceBadge(item.DoTinCayOCR)}
+                        </td>
+
+                        <td className="py-3 px-4 align-top font-mono text-xs text-stone-600 whitespace-nowrap">
+                          {formatDateTime(item.NgayTao)}
+                        </td>
+
+                        <td className="py-3 px-4 align-top text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            {readyForReview && (
+                              <Link
+                                to={`/hau-kiem/${item.MaVanBan}`}
+                                className="h-8 px-2.5 bg-[#14532D] hover:bg-[#166534] text-white text-xs font-medium rounded-[2px] border border-[#14532D] transition-colors inline-flex items-center"
+                              >
+                                Hậu kiểm
+                              </Link>
+                            )}
+
+                            {item.TrangThaiXuLy === 'Lỗi' && (
+                              <button
+                                type="button"
+                                disabled={Boolean(retryingId)}
+                                onClick={() => handleRetryOcr(item)}
+                                className="h-8 px-2 bg-white hover:bg-stone-100 text-stone-700 text-xs font-medium rounded-[2px] border border-stone-300 transition-colors disabled:opacity-50 cursor-pointer"
+                              >
+                                {isRetrying ? 'Đang gửi...' : 'Quét lại'}
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => setDetailId(item.MaVanBan)}
+                              className="h-8 px-2 bg-transparent hover:bg-stone-100 text-[#14532D] text-xs font-medium rounded-[2px] transition-colors cursor-pointer"
+                            >
+                              Xem
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDeletingItem(item);
+                                setDeleteError('');
+                              }}
+                              className="h-8 px-2 bg-transparent hover:bg-red-50 text-[#991B1B] text-xs font-medium rounded-[2px] transition-colors cursor-pointer"
+                            >
+                              Xóa
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

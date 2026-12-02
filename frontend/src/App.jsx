@@ -7,10 +7,11 @@ import LoginPage from './pages/LoginPage';
 import HomePage from './pages/HomePage';
 import TraCuuVanBanPage from './pages/TraCuuVanBanPage';
 import SoHoaPage from './pages/SoHoaPage';
+import HauKiemListPage from './pages/HauKiemListPage';
+import HauKiemDetailPage from './pages/HauKiemDetailPage';
 import LoaiVanBanPage from './pages/LoaiVanBanPage';
 import UsersPage from './pages/UsersPage';
 import AuditLogPage from './pages/AuditLogPage';
-import ModulePlaceholder from './pages/ModulePlaceholder';
 import ForbiddenPage from './pages/ForbiddenPage';
 import NotFoundPage from './pages/NotFoundPage';
 
@@ -33,15 +34,8 @@ export default function App() {
                 {/* Tuyến riêng cho Nhân viên Văn thư */}
                 <Route element={<ProtectedRoute allowedRoles={['VanThu']} />}>
                   <Route path="/so-hoa" element={<SoHoaPage />} />
-                  <Route
-                    path="/hau-kiem"
-                    element={
-                      <ModulePlaceholder
-                        title="Hậu kiểm hồ sơ"
-                        description="Không gian đối chiếu bản gốc song song với kết quả nhận dạng trước khi lưu trữ chính thức sẽ sớm được kích hoạt."
-                      />
-                    }
-                  />
+                  <Route path="/hau-kiem" element={<HauKiemListPage />} />
+                  <Route path="/hau-kiem/:id" element={<HauKiemDetailPage />} />
                 </Route>
 
                 {/* Tuyến cho Quản trị viên và Nhân viên Văn thư */}

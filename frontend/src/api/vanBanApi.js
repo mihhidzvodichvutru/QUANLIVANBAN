@@ -71,6 +71,21 @@ const vanBanApi = {
 
     return axiosClient.get('/van-ban/hang-doi', { params });
   },
+
+  // [Chặng 3C] GET /api/van-ban/:id/hau-kiem (tải chi tiết hồ sơ đối chiếu hậu kiểm)
+  getHauKiemById(id) {
+    return axiosClient.get(`/van-ban/${id}/hau-kiem`);
+  },
+
+  // [Chặng 3C] PUT /api/van-ban/:id/hau-kiem (action: 'draft' | 'approve')
+  hauKiem(id, payload) {
+    return axiosClient.put(`/van-ban/${id}/hau-kiem`, payload);
+  },
+
+  // [Chặng 3C] POST /api/van-ban/:id/retry-ocr (đẩy lại hồ sơ vào hàng đợi OCR)
+  retryOcr(id) {
+    return axiosClient.post(`/van-ban/${id}/retry-ocr`);
+  },
 };
 
 /**

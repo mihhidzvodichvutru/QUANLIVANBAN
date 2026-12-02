@@ -75,18 +75,54 @@ function isPdfDocument(fileBuffer, mimeType = '', fileUrl = '') {
 }
 
 /**
- * Tiền xử lý ảnh bằng Sharp: xoay theo EXIF, giới hạn ảnh quá khổ, chuyển xám
- * (giảm nhiễu con dấu đỏ), cân bằng sáng tối và làm sắc nét dấu phụ tiếng Việt.
+ * Loại bỏ nhiễu con dấu đỏ (dấu tròn cơ quan, dấu công văn đến/khẩn) trên kênh RGB:
+ * - Các điểm ảnh thiên đỏ (R cao hơn hẳn G và B) được nâng sáng về trắng để triệt tiêu con dấu.
+ * - Chữ đen in đè dưới con dấu (R thấp) và chữ ký mực xanh vẫn được giữ nguyên độ đậm.
+ */
+function suppressRedStampInRgbBuffer(data, channels) {
+  if (channels < 3) return;
+
+  for (let i = 0; i < data.length; i += channels) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    const maxGB = g > b ? g : b;
+    const redness = r - maxGB;
+
+    if (r > 85 && redness > 25) {
+      data[i] = Math.min(255, Math.round(r + redness * 1.2));
+    }
+  }
+}
+
+/**
+ * Tiền xử lý ảnh bằng Sharp: xoay theo EXIF, giới hạn ảnh quá khổ, triệt tiêu
+ * con dấu đỏ và tách kênh đỏ, cân bằng sáng tối và làm sắc nét dấu phụ tiếng Việt.
  * Tuyệt đối không dùng .threshold() cứng để tránh làm rụng dấu nặng/dấu hỏi.
  */
 async function preprocessImageBuffer(inputBuffer) {
   try {
-    return await sharp(inputBuffer, { failOn: 'error' })
+    const { data, info } = await sharp(inputBuffer, { failOn: 'error' })
       .rotate()
       .resize({ width: MAX_IMAGE_WIDTH_PX, withoutEnlargement: true })
-      .grayscale()
+      .toColorspace('srgb')
+      .flatten({ background: '#ffffff' })
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+
+    suppressRedStampInRgbBuffer(data, info.channels);
+
+    return await sharp(data, {
+      raw: {
+        width: info.width,
+        height: info.height,
+        channels: info.channels,
+      },
+    })
+      .extractChannel(0)
       .normalize()
       .sharpen({ sigma: 1.1 })
+      .withMetadata({ density: 300 })
       .png()
       .toBuffer();
   } catch (err) {
@@ -95,8 +131,41 @@ async function preprocessImageBuffer(inputBuffer) {
 }
 
 /**
+ * Bổ sung polyfill nhẹ cho Node.js 20 khi nạp pdfjs-dist (bên trong pdf-to-img v7):
+ * thiếu Promise.withResolvers hoặc ArrayBuffer.prototype.transferToFixedLength sẽ khiến
+ * pdfjs-dist lỗi hoặc render trang trắng.
+ */
+function ensurePdfJsRuntimePolyfills() {
+  if (typeof Promise.withResolvers !== 'function') {
+    Promise.withResolvers = function withResolvers() {
+      let resolve;
+      let reject;
+      const promise = new Promise((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+  }
+
+  if (typeof ArrayBuffer.prototype.transferToFixedLength !== 'function') {
+    // eslint-disable-next-line no-extend-native
+    ArrayBuffer.prototype.transferToFixedLength = function transferToFixedLength(newByteLength) {
+      const targetLength = newByteLength === undefined ? this.byteLength : Number(newByteLength);
+      const copy = new ArrayBuffer(targetLength);
+      new Uint8Array(copy).set(
+        new Uint8Array(this, 0, Math.min(targetLength, this.byteLength))
+      );
+      return copy;
+    };
+  }
+}
+
+/**
  * Bộ sinh tuần tự từng trang ảnh đã tiền xử lý:
- * - Nếu là PDF: nạp động pdf-to-img (tránh ERR_REQUIRE_ESM), duyệt từng trang giải phóng RAM ngay.
+ * - Nếu là PDF: nạp động pdf-to-img (tránh ERR_REQUIRE_ESM), bật annotationMode=2
+ *   (ENABLE_FORMS) để render cả chữ ký điện tử, con dấu và số/ngày đóng chèn;
+ *   duyệt từng trang giải phóng RAM ngay.
  * - Nếu là ảnh đơn lẻ: tiền xử lý trực tiếp và trả về 1 trang.
  */
 async function* iterDocumentPages(
@@ -111,8 +180,12 @@ async function* iterDocumentPages(
     let pageCount = 0;
 
     try {
+      ensurePdfJsRuntimePolyfills();
       const { pdf } = await import('pdf-to-img');
-      const document = await pdf(fileBuffer, { scale: 2.5 });
+      const document = await pdf(fileBuffer, {
+        scale: 2.5,
+        renderParams: { annotationMode: 2 },
+      });
 
       for await (const rawPagePng of document) {
         if (pageCount >= safeMaxPages) break;

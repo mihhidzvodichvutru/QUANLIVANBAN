@@ -916,6 +916,7 @@ exports.getHangDoiOcr = async (req, res) => {
     });
   }
 };
+
 /**
  * [Chặng 3C] Tạo nhãn định danh an toàn cho Nhật ký hoạt động (tuyệt đối không in UUID thô).
  */
@@ -985,22 +986,36 @@ exports.getHauKiemById = async (req, res) => {
  * [Chặng 3C] Lưu nháp hiệu đính (action='draft') hoặc Phê duyệt & Lưu trữ chính thức (action='approve').
  */
 exports.hauKiemVanBan = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const {
-      action,
-      SoKyHieu,
-      NgayBanHanh,
-      CoQuanBanHanh,
-      TrichYeu,
-      MaLoai,
-      NoiDungFullText,
-    } = req.validatedBody;
-    const isApprove = action === 'approve';
+  const { id } = req.params;
+  const {
+    action,
+    SoKyHieu,
+    NgayBanHanh,
+    CoQuanBanHanh,
+    TrichYeu,
+    MaLoai,
+    NoiDungFullText,
+  } = req.validatedBody;
+  const isApprove = action === 'approve';
 
-    // 1. Kiểm tra hồ sơ tồn tại
+  try {
+    // 1. Lấy bản ghi hiện tại (đủ các cột để bảo toàn trường không truyền lên khi lưu nháp)
     const [existingRows] = await pool.query(
-      'SELECT MaVanBan, SoKyHieu, TenTepGoc, TrangThaiXuLy, ThongBaoLoi FROM VanBan WHERE MaVanBan = ?',
+      `
+      SELECT
+        MaVanBan,
+        SoKyHieu,
+        DATE_FORMAT(NgayBanHanh, '%Y-%m-%d') AS NgayBanHanh,
+        CoQuanBanHanh,
+        TrichYeu,
+        MaLoai,
+        NoiDungFullText,
+        TenTepGoc,
+        TrangThaiXuLy,
+        ThongBaoLoi
+      FROM VanBan
+      WHERE MaVanBan = ?
+      `,
       [id]
     );
     if (existingRows.length === 0) {
@@ -1012,31 +1027,43 @@ exports.hauKiemVanBan = async (req, res) => {
 
     const existingDoc = existingRows[0];
 
-    // 2. Chặn hậu kiểm khi hồ sơ đang chạy OCR trong hàng đợi
+    // 2. Kiểm soát máy trạng thái: chỉ hậu kiểm hồ sơ đang 'Chờ hậu kiểm' hoặc 'Lỗi'
     if (
       existingDoc.TrangThaiXuLy === 'Đang chờ OCR' ||
       existingDoc.TrangThaiXuLy === 'Đang xử lý'
     ) {
       return res.status(409).json({
         status: 'ERROR',
-        message: 'Hồ sơ đang được hệ thống nhận dạng OCR, vui lòng chờ hoàn tất trước khi hậu kiểm.',
+        message:
+          'Hồ sơ đang được hệ thống nhận dạng OCR, vui lòng chờ hoàn tất trước khi hậu kiểm.',
       });
     }
 
-    // Không cho hạ hồ sơ đã phê duyệt lưu trữ chính thức về dạng nháp
-    if (!isApprove && existingDoc.TrangThaiXuLy === 'Đã lưu trữ') {
+    if (existingDoc.TrangThaiXuLy === 'Đã lưu trữ') {
       return res.status(409).json({
         status: 'ERROR',
-        message: 'Hồ sơ đã được phê duyệt lưu trữ chính thức, không thể lưu dưới dạng nháp.',
+        message: isApprove
+          ? 'Hồ sơ này đã được phê duyệt lưu trữ chính thức. Nếu cần chỉnh sửa, vui lòng thao tác tại mục Tra cứu văn bản.'
+          : 'Hồ sơ đã được phê duyệt lưu trữ chính thức, không thể lưu dưới dạng nháp.',
       });
     }
+
+    // Ghép an toàn: giữ lại giá trị cũ nếu trường không truyền lên (undefined)
+    const nextSoKyHieu = SoKyHieu !== undefined ? SoKyHieu : existingDoc.SoKyHieu;
+    const nextNgayBanHanh = NgayBanHanh !== undefined ? NgayBanHanh : existingDoc.NgayBanHanh;
+    const nextCoQuanBanHanh =
+      CoQuanBanHanh !== undefined ? CoQuanBanHanh : existingDoc.CoQuanBanHanh;
+    const nextTrichYeu = TrichYeu !== undefined ? TrichYeu : existingDoc.TrichYeu;
+    const nextMaLoai = MaLoai !== undefined ? MaLoai : existingDoc.MaLoai;
+    const nextNoiDungFullText =
+      NoiDungFullText !== undefined ? NoiDungFullText : existingDoc.NoiDungFullText;
 
     // 3. Kiểm tra danh mục Loại văn bản nếu có chọn
     let tenLoaiVanBan = null;
-    if (MaLoai) {
+    if (nextMaLoai) {
       const [loaiRows] = await pool.query(
         'SELECT MaLoai, TenLoaiVanBan FROM LoaiVanBan WHERE MaLoai = ?',
-        [MaLoai]
+        [nextMaLoai]
       );
       if (loaiRows.length === 0) {
         return res.status(400).json({
@@ -1049,15 +1076,15 @@ exports.hauKiemVanBan = async (req, res) => {
     }
 
     // 4. Chống trùng Số ký hiệu với hồ sơ khác (không phân biệt hoa/thường)
-    if (SoKyHieu) {
+    if (nextSoKyHieu) {
       const [dupRows] = await pool.query(
         'SELECT MaVanBan FROM VanBan WHERE LOWER(SoKyHieu) = LOWER(?) AND MaVanBan != ? LIMIT 1',
-        [SoKyHieu, id]
+        [nextSoKyHieu, id]
       );
       if (dupRows.length > 0) {
         await logActivity(
           req.user.MaNguoiDung,
-          `${isApprove ? 'Phê duyệt lưu trữ' : 'Lưu nháp hậu kiểm'} văn bản thất bại do trùng số ký hiệu: ${SoKyHieu}`,
+          `${isApprove ? 'Phê duyệt lưu trữ' : 'Lưu nháp hậu kiểm'} văn bản thất bại do trùng số ký hiệu: ${nextSoKyHieu}`,
           'Thất bại'
         );
         return res.status(409).json({
@@ -1073,9 +1100,7 @@ exports.hauKiemVanBan = async (req, res) => {
       }
     }
 
-    // 5. Xác định trạng thái sau khi lưu:
-    // - Phê duyệt: chốt 'Đã lưu trữ' và xóa sạch ThongBaoLoi
-    // - Lưu nháp: giữ nguyên 'Chờ hậu kiểm' (hoặc giữ 'Lỗi' nếu đang sửa dở hồ sơ lỗi)
+    // 5. Xác định trạng thái sau khi lưu & cập nhật nguyên tử (chống xung đột song song)
     const nextStatus = isApprove
       ? 'Đã lưu trữ'
       : existingDoc.TrangThaiXuLy === 'Lỗi'
@@ -1083,7 +1108,7 @@ exports.hauKiemVanBan = async (req, res) => {
         : 'Chờ hậu kiểm';
     const nextThongBaoLoi = isApprove ? null : existingDoc.ThongBaoLoi;
 
-    await pool.query(
+    const [updateResult] = await pool.query(
       `
       UPDATE VanBan
       SET
@@ -1095,24 +1120,31 @@ exports.hauKiemVanBan = async (req, res) => {
         NoiDungFullText = ?,
         TrangThaiXuLy = ?,
         ThongBaoLoi = ?
-      WHERE MaVanBan = ?
+      WHERE MaVanBan = ? AND TrangThaiXuLy IN ('Chờ hậu kiểm', 'Lỗi')
       `,
       [
-        SoKyHieu,
-        NgayBanHanh,
-        CoQuanBanHanh,
-        TrichYeu,
-        MaLoai,
-        NoiDungFullText,
+        nextSoKyHieu,
+        nextNgayBanHanh,
+        nextCoQuanBanHanh,
+        nextTrichYeu,
+        nextMaLoai,
+        nextNoiDungFullText,
         nextStatus,
         nextThongBaoLoi,
         id,
       ]
     );
 
+    if (updateResult.affectedRows === 0) {
+      return res.status(409).json({
+        status: 'ERROR',
+        message: 'Trạng thái hồ sơ vừa thay đổi bởi thao tác khác, vui lòng tải lại trang.',
+      });
+    }
+
     // 6. Ghi Nhật ký hoạt động (dùng SoKyHieu hoặc TenTepGoc, không dùng UUID thô)
     const docLabel = buildAuditDocLabel(
-      SoKyHieu || existingDoc.SoKyHieu,
+      nextSoKyHieu || existingDoc.SoKyHieu,
       existingDoc.TenTepGoc
     );
     const auditMessage = isApprove
@@ -1158,6 +1190,11 @@ exports.hauKiemVanBan = async (req, res) => {
     });
   } catch (error) {
     if (error.code === 'ER_DUP_ENTRY') {
+      await logActivity(
+        req.user.MaNguoiDung,
+        `${isApprove ? 'Phê duyệt lưu trữ' : 'Lưu nháp hậu kiểm'} văn bản thất bại do trùng số ký hiệu: ${SoKyHieu || 'N/A'}`,
+        'Thất bại'
+      );
       return res.status(409).json({
         status: 'ERROR',
         message: 'Số ký hiệu văn bản này đã tồn tại trong hệ thống.',
@@ -1206,7 +1243,7 @@ exports.retryOcr = async (req, res) => {
     const doc = rows[0];
     const docLabel = buildAuditDocLabel(doc.SoKyHieu, doc.TenTepGoc);
 
-    // 1. Chặn đẩy trùng tác vụ khi đang chờ/đang xử lý OCR
+    // 1. Chặn đẩy trùng tác vụ khi đang chờ/đang xử lý OCR hoặc đã lưu trữ
     if (doc.TrangThaiXuLy === 'Đang chờ OCR' || doc.TrangThaiXuLy === 'Đang xử lý') {
       return res.status(409).json({
         status: 'ERROR',
@@ -1214,7 +1251,6 @@ exports.retryOcr = async (req, res) => {
       });
     }
 
-    // Không cho quét lại OCR hồ sơ đã phê duyệt lưu trữ chính thức
     if (doc.TrangThaiXuLy === 'Đã lưu trữ') {
       return res.status(409).json({
         status: 'ERROR',
@@ -1242,18 +1278,25 @@ exports.retryOcr = async (req, res) => {
       });
     }
 
-    // 3. Reset trạng thái về 'Đang chờ OCR', xóa ThongBaoLoi và DoTinCayOCR cũ
-    await pool.query(
+    // 3. Reset nguyên tử về 'Đang chờ OCR' (chống bấm đúp đẩy 2 job trùng vào BullMQ)
+    const [updateResult] = await pool.query(
       `
       UPDATE VanBan
       SET
         TrangThaiXuLy = 'Đang chờ OCR',
         ThongBaoLoi = NULL,
         DoTinCayOCR = NULL
-      WHERE MaVanBan = ?
+      WHERE MaVanBan = ? AND TrangThaiXuLy IN ('Chờ hậu kiểm', 'Lỗi')
       `,
       [id]
     );
+
+    if (updateResult.affectedRows === 0) {
+      return res.status(409).json({
+        status: 'ERROR',
+        message: 'Hồ sơ vừa được đưa vào hàng đợi OCR bởi thao tác khác.',
+      });
+    }
 
     // 4. Đẩy lại tác vụ vào BullMQ (rollback trạng thái cũ nếu đẩy hàng đợi thất bại)
     try {

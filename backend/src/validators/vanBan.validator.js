@@ -309,7 +309,7 @@ async function validateUpdateVanBan(req, res, next) {
 /**
  * [Chặng 3C] Kiểm tra dữ liệu Hậu kiểm văn bản (PUT /api/van-ban/:id/hau-kiem)
  * - action = 'approve' (mặc định): Phê duyệt & Lưu trữ (bắt buộc đủ 5 trường nghiệp vụ).
- * - action = 'draft': Lưu nháp (cho phép để trống một số trường, vẫn kiểm tra định dạng nếu có nhập).
+ * - action = 'draft': Lưu nháp (cho phép bỏ trống hoặc gửi từng phần, không xóa nhầm trường không truyền lên).
  */
 function validateHauKiemVanBan(req, res, next) {
   const errors = [];
@@ -324,6 +324,13 @@ function validateHauKiemVanBan(req, res, next) {
   }
 
   const isApprove = action === 'approve';
+
+  const hasSoKyHieu = body.SoKyHieu !== undefined;
+  const hasNgayBanHanh = body.NgayBanHanh !== undefined;
+  const hasCoQuanBanHanh = body.CoQuanBanHanh !== undefined;
+  const hasTrichYeu = body.TrichYeu !== undefined;
+  const hasMaLoai = body.MaLoai !== undefined;
+  const hasNoiDungFullText = body.NoiDungFullText !== undefined;
 
   const soKyHieu = toTrimmedString(body.SoKyHieu);
   const ngayBanHanh = toTrimmedString(body.NgayBanHanh);
@@ -341,6 +348,7 @@ function validateHauKiemVanBan(req, res, next) {
       });
     }
   } else if (
+    hasSoKyHieu &&
     soKyHieu &&
     (soKyHieu.length < 2 || soKyHieu.length > 50 || CONTROL_CHAR_REGEX.test(soKyHieu))
   ) {
@@ -358,7 +366,7 @@ function validateHauKiemVanBan(req, res, next) {
         message: 'Ngày ban hành bắt buộc nhập và phải đúng định dạng YYYY-MM-DD.',
       });
     }
-  } else if (ngayBanHanh && !isValidIsoDate(ngayBanHanh)) {
+  } else if (hasNgayBanHanh && ngayBanHanh && !isValidIsoDate(ngayBanHanh)) {
     errors.push({
       field: 'NgayBanHanh',
       message: 'Ngày ban hành phải đúng định dạng lịch hợp lệ YYYY-MM-DD.',
@@ -377,7 +385,10 @@ function validateHauKiemVanBan(req, res, next) {
         message: 'Cơ quan ban hành bắt buộc nhập, dài từ 2 đến 255 ký tự.',
       });
     }
-  } else if (coQuanBanHanh.length > 255 || CONTROL_CHAR_REGEX.test(coQuanBanHanh)) {
+  } else if (
+    hasCoQuanBanHanh &&
+    (coQuanBanHanh.length > 255 || CONTROL_CHAR_REGEX.test(coQuanBanHanh))
+  ) {
     errors.push({
       field: 'CoQuanBanHanh',
       message: 'Cơ quan ban hành không được vượt quá 255 ký tự.',
@@ -392,7 +403,7 @@ function validateHauKiemVanBan(req, res, next) {
         message: 'Trích yếu nội dung bắt buộc nhập, dài từ 5 đến 2000 ký tự.',
       });
     }
-  } else if (trichYeu.length > 2000) {
+  } else if (hasTrichYeu && trichYeu.length > 2000) {
     errors.push({
       field: 'TrichYeu',
       message: 'Trích yếu nội dung không được vượt quá 2000 ký tự.',
@@ -417,14 +428,20 @@ function validateHauKiemVanBan(req, res, next) {
     });
   }
 
+  // Giữ undefined cho trường không gửi lên ở chế độ draft (và NoiDungFullText)
+  // để Controller giữ nguyên giá trị OCR sẵn có thay vì vô tình ghi đè NULL.
   req.validatedBody = {
     action,
-    SoKyHieu: soKyHieu || null,
-    NgayBanHanh: ngayBanHanh || null,
-    CoQuanBanHanh: coQuanBanHanh || null,
-    TrichYeu: trichYeu || null,
-    MaLoai: maLoai || null,
-    NoiDungFullText: noiDungFullText || null,
+    SoKyHieu: isApprove ? soKyHieu : hasSoKyHieu ? soKyHieu || null : undefined,
+    NgayBanHanh: isApprove ? ngayBanHanh : hasNgayBanHanh ? ngayBanHanh || null : undefined,
+    CoQuanBanHanh: isApprove
+      ? coQuanBanHanh
+      : hasCoQuanBanHanh
+        ? coQuanBanHanh || null
+        : undefined,
+    TrichYeu: isApprove ? trichYeu : hasTrichYeu ? trichYeu || null : undefined,
+    MaLoai: isApprove ? maLoai : hasMaLoai ? maLoai || null : undefined,
+    NoiDungFullText: hasNoiDungFullText ? noiDungFullText || null : undefined,
   };
 
   return next();

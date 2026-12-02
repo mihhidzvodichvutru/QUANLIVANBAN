@@ -306,9 +306,134 @@ async function validateUpdateVanBan(req, res, next) {
   return next();
 }
 
+/**
+ * [Chặng 3C] Kiểm tra dữ liệu Hậu kiểm văn bản (PUT /api/van-ban/:id/hau-kiem)
+ * - action = 'approve' (mặc định): Phê duyệt & Lưu trữ (bắt buộc đủ 5 trường nghiệp vụ).
+ * - action = 'draft': Lưu nháp (cho phép để trống một số trường, vẫn kiểm tra định dạng nếu có nhập).
+ */
+function validateHauKiemVanBan(req, res, next) {
+  const errors = [];
+  const body = req.body || {};
+
+  const action = toTrimmedString(body.action) || 'approve';
+  if (!['approve', 'draft'].includes(action)) {
+    errors.push({
+      field: 'action',
+      message: 'Hành động hậu kiểm không hợp lệ (chỉ chấp nhận "draft" hoặc "approve").',
+    });
+  }
+
+  const isApprove = action === 'approve';
+
+  const soKyHieu = toTrimmedString(body.SoKyHieu);
+  const ngayBanHanh = toTrimmedString(body.NgayBanHanh);
+  const coQuanBanHanh = toTrimmedString(body.CoQuanBanHanh);
+  const trichYeu = toTrimmedString(body.TrichYeu);
+  const maLoai = toTrimmedString(body.MaLoai);
+  const noiDungFullText = toTrimmedString(body.NoiDungFullText);
+
+  // 1. Số ký hiệu
+  if (isApprove) {
+    if (soKyHieu.length < 2 || soKyHieu.length > 50 || CONTROL_CHAR_REGEX.test(soKyHieu)) {
+      errors.push({
+        field: 'SoKyHieu',
+        message: 'Số ký hiệu bắt buộc nhập, dài từ 2 đến 50 ký tự.',
+      });
+    }
+  } else if (
+    soKyHieu &&
+    (soKyHieu.length < 2 || soKyHieu.length > 50 || CONTROL_CHAR_REGEX.test(soKyHieu))
+  ) {
+    errors.push({
+      field: 'SoKyHieu',
+      message: 'Số ký hiệu phải dài từ 2 đến 50 ký tự.',
+    });
+  }
+
+  // 2. Ngày ban hành (YYYY-MM-DD, xác thực ngày lịch thật qua Date.UTC)
+  if (isApprove) {
+    if (!isValidIsoDate(ngayBanHanh)) {
+      errors.push({
+        field: 'NgayBanHanh',
+        message: 'Ngày ban hành bắt buộc nhập và phải đúng định dạng YYYY-MM-DD.',
+      });
+    }
+  } else if (ngayBanHanh && !isValidIsoDate(ngayBanHanh)) {
+    errors.push({
+      field: 'NgayBanHanh',
+      message: 'Ngày ban hành phải đúng định dạng lịch hợp lệ YYYY-MM-DD.',
+    });
+  }
+
+  // 3. Cơ quan ban hành
+  if (isApprove) {
+    if (
+      coQuanBanHanh.length < 2 ||
+      coQuanBanHanh.length > 255 ||
+      CONTROL_CHAR_REGEX.test(coQuanBanHanh)
+    ) {
+      errors.push({
+        field: 'CoQuanBanHanh',
+        message: 'Cơ quan ban hành bắt buộc nhập, dài từ 2 đến 255 ký tự.',
+      });
+    }
+  } else if (coQuanBanHanh.length > 255 || CONTROL_CHAR_REGEX.test(coQuanBanHanh)) {
+    errors.push({
+      field: 'CoQuanBanHanh',
+      message: 'Cơ quan ban hành không được vượt quá 255 ký tự.',
+    });
+  }
+
+  // 4. Trích yếu
+  if (isApprove) {
+    if (trichYeu.length < 5 || trichYeu.length > 2000) {
+      errors.push({
+        field: 'TrichYeu',
+        message: 'Trích yếu nội dung bắt buộc nhập, dài từ 5 đến 2000 ký tự.',
+      });
+    }
+  } else if (trichYeu.length > 2000) {
+    errors.push({
+      field: 'TrichYeu',
+      message: 'Trích yếu nội dung không được vượt quá 2000 ký tự.',
+    });
+  }
+
+  // 5. Loại văn bản
+  if (isApprove && !maLoai) {
+    errors.push({
+      field: 'MaLoai',
+      message: 'Vui lòng chọn loại văn bản trước khi phê duyệt lưu trữ.',
+    });
+  }
+
+  if (errors.length > 0) {
+    return res.status(400).json({
+      status: 'ERROR',
+      message: isApprove
+        ? 'Vui lòng kiểm tra và điền đầy đủ thông tin bắt buộc trước khi lưu trữ.'
+        : 'Dữ liệu lưu nháp không hợp lệ.',
+      errors,
+    });
+  }
+
+  req.validatedBody = {
+    action,
+    SoKyHieu: soKyHieu || null,
+    NgayBanHanh: ngayBanHanh || null,
+    CoQuanBanHanh: coQuanBanHanh || null,
+    TrichYeu: trichYeu || null,
+    MaLoai: maLoai || null,
+    NoiDungFullText: noiDungFullText || null,
+  };
+
+  return next();
+}
+
 module.exports = {
   VALID_STATUSES,
   validateListVanBanQuery,
   validateCreateVanBan,
   validateUpdateVanBan,
+  validateHauKiemVanBan,
 };

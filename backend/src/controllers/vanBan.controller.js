@@ -679,6 +679,44 @@ exports.deleteVanBan = async (req, res) => {
  * [Chặng 3A] Tiếp nhận đồng thời 1–10 tệp (PDF/PNG/JPG <= 15MB), đẩy Cloudinary,
  * tạo bản ghi 'Đang chờ OCR', xếp vào hàng đợi BullMQ và trả ngay HTTP 202 Accepted.
  */
+/**
+ * [Nhóm 1B - BUG-1B-UX-01] Ánh xạ lỗi nội dung tệp (http_code 400) từ Cloudinary
+ * sang thông báo tiếng Việt thân thiện.
+ * Trả về null nếu là lỗi hạ tầng/xác thực (401, 5xx, mất mạng...) để rollback cả lô.
+ */
+function mapCloudinaryFileError(error) {
+  if (Number(error?.http_code) !== 400) {
+    return null;
+  }
+
+  const rawMessage = String(error?.message || '');
+
+  if (/password-protected/i.test(rawMessage)) {
+    return 'Tệp PDF đang bị khóa mật khẩu, vui lòng gỡ mật khẩu trước khi tải lên số hóa.';
+  }
+
+  if (/empty file/i.test(rawMessage)) {
+    return 'Tệp tải lên đang bị rỗng (0 byte), không thể số hóa.';
+  }
+
+  if (/invalid pdf|invalid image|corrupt|unsupported/i.test(rawMessage)) {
+    return 'Tệp tải lên bị hỏng cấu trúc hoặc không đúng định dạng hợp lệ, vui lòng kiểm tra lại.';
+  }
+
+  if (/file size too large|too large/i.test(rawMessage)) {
+    return 'Dung lượng tệp vượt quá giới hạn cho phép của hệ thống lưu trữ.';
+  }
+
+  return 'Tệp tải lên không hợp lệ, vui lòng kiểm tra lại định dạng và nội dung tệp.';
+}
+
+/**
+ * POST /api/van-ban/upload
+ * [Chặng 3A / Nhóm 1B] Tiếp nhận đồng thời 1–10 tệp (PDF/PNG/JPG <= 15MB),
+ * cô lập tệp lỗi (0 byte, PDF khóa mật khẩu, PDF/ảnh hỏng cấu trúc) để không làm
+ * gián đoạn các tệp hợp lệ trong cùng lô, đẩy Cloudinary, tạo bản ghi 'Đang chờ OCR',
+ * xếp vào hàng đợi BullMQ và trả ngay HTTP 202 Accepted.
+ */
 exports.uploadBatchVanBan = async (req, res) => {
   const files = req.files || [];
   if (files.length === 0) {
@@ -692,6 +730,7 @@ exports.uploadBatchVanBan = async (req, res) => {
   const uploadedUrls = [];
   const createdRecords = [];
   const jobsToEnqueue = [];
+  const rejectedFiles = [];
 
   try {
     // 0. Kiểm tra sớm kết nối Redis tránh treo request và tránh upload rác lên Cloudinary
@@ -707,13 +746,37 @@ exports.uploadBatchVanBan = async (req, res) => {
       });
     }
 
-    // 1. Upload Cloudinary & INSERT bản ghi trạng thái 'Đang chờ OCR'
+    // 1. Upload Cloudinary & INSERT bản ghi trạng thái 'Đang chờ OCR' (cô lập từng tệp lỗi)
     for (const file of files) {
       const rawOriginalName =
         file.originalNameUtf8 || decodeOriginalFilename(file.originalname || 'van-ban');
       const tenTepGoc = truncateFileName(rawOriginalName, 255);
 
-      const uploadResult = await uploadDocumentFile(file.path);
+      // Chặn tệp rỗng 0 byte ngay tại đây (xử lý BUG-1B-01 không cần đụng upload.middleware.js)
+      if (!file.size || file.size === 0) {
+        rejectedFiles.push({
+          fileName: tenTepGoc,
+          reason: 'Tệp tải lên đang bị rỗng (0 byte), không thể số hóa.',
+        });
+        continue;
+      }
+
+      let uploadResult;
+      try {
+        uploadResult = await uploadDocumentFile(file.path);
+      } catch (uploadErr) {
+        const friendlyReason = mapCloudinaryFileError(uploadErr);
+        if (friendlyReason) {
+          rejectedFiles.push({
+            fileName: tenTepGoc,
+            reason: friendlyReason,
+          });
+          continue;
+        }
+        // Lỗi hạ tầng / sai API secret / mất mạng -> ném ra ngoài để rollback toàn bộ lô
+        throw uploadErr;
+      }
+
       uploadedUrls.push(uploadResult.secureUrl);
 
       const maVanBan = crypto.randomUUID();
@@ -744,29 +807,62 @@ exports.uploadBatchVanBan = async (req, res) => {
       });
     }
 
-    // 2. Đẩy toàn bộ job vào hàng đợi BullMQ sau khi toàn lô đã lưu an toàn vào DB
+    // Nếu 100% tệp trong lô bị từ chối (0 byte / PDF khóa mật khẩu / PDF hỏng) -> trả HTTP 400
+    if (createdRecords.length === 0) {
+      const rejectedSummary = rejectedFiles
+        .map((item) => item.fileName)
+        .join(', ')
+        .slice(0, 160);
+
+      await logActivity(
+        req.user.MaNguoiDung,
+        `Tải lên ${rejectedFiles.length} tệp số hóa bị từ chối: ${rejectedSummary}`.slice(0, 250),
+        'Thất bại'
+      );
+
+      return res.status(400).json({
+        status: 'ERROR',
+        message:
+          rejectedFiles.length === 1
+            ? rejectedFiles[0].reason
+            : `Không thể tiếp nhận ${rejectedFiles.length} tệp do tệp bị lỗi hoặc không hợp lệ.`,
+        errors: rejectedFiles.map((item) => ({
+          field: 'files',
+          fileName: item.fileName,
+          message: `"${item.fileName}": ${item.reason}`,
+        })),
+        rejectedFiles,
+      });
+    }
+
+    // 2. Đẩy toàn bộ job hợp lệ vào hàng đợi BullMQ sau khi đã lưu an toàn vào DB
     for (const jobPayload of jobsToEnqueue) {
       await enqueueOcrJob(jobPayload);
     }
 
-    // 3. Ghi Audit Log Fail-safe
+    // 3. Ghi Audit Log Fail-safe (dùng TenTepGoc, tuyệt đối không in UUID thô)
     const summaryNames = createdRecords
       .map((item) => item.TenTepGoc)
       .join(', ')
-      .slice(0, 180);
-    await logActivity(
-      req.user.MaNguoiDung,
-      `Tải lên ${createdRecords.length} tệp số hóa OCR: ${summaryNames}`,
-      'Thành công'
-    );
+      .slice(0, 150);
+    const auditAction =
+      rejectedFiles.length > 0
+        ? `Tải lên ${createdRecords.length} tệp số hóa OCR (bỏ qua ${rejectedFiles.length} tệp lỗi): ${summaryNames}`
+        : `Tải lên ${createdRecords.length} tệp số hóa OCR: ${summaryNames}`;
+
+    await logActivity(req.user.MaNguoiDung, auditAction.slice(0, 250), 'Thành công');
 
     return res.status(202).json({
       status: 'OK',
-      message: `Đã tiếp nhận ${createdRecords.length} tệp và đưa vào hàng đợi xử lý OCR.`,
+      message:
+        rejectedFiles.length > 0
+          ? `Đã tiếp nhận ${createdRecords.length} tệp vào hàng đợi OCR và bỏ qua ${rejectedFiles.length} tệp không hợp lệ.`
+          : `Đã tiếp nhận ${createdRecords.length} tệp và đưa vào hàng đợi xử lý OCR.`,
       data: createdRecords,
+      rejectedFiles,
     });
   } catch (error) {
-    // Rollback toàn bộ tệp đã đẩy Cloudinary & bản ghi DB nếu lỗi giữa chừng
+    // Rollback toàn bộ tệp đã đẩy Cloudinary & bản ghi DB nếu lỗi hạ tầng giữa chừng
     await Promise.all(uploadedUrls.map((url) => deleteDocumentFileByUrl(url)));
     if (createdRecords.length > 0) {
       const ids = createdRecords.map((r) => r.MaVanBan);

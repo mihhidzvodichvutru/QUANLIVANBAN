@@ -10,6 +10,18 @@ const {
 const TESSDATA_DIR = path.resolve(__dirname, '../assets/tessdata');
 const VIE_TRAINEDDATA_PATH = path.join(TESSDATA_DIR, 'vie.traineddata');
 
+// Cấu hình Tesseract tối ưu cho bản vie.traineddata fast (518.8 KB) trên WASM SIMD
+const TESSERACT_OEM = 1;
+const TESSERACT_PARAMS = {
+  tessedit_pageseg_mode: '3',
+  user_defined_dpi: '300',
+};
+
+// Ngưỡng kích hoạt đối chứng PSM=6 khi PSM=3 nghi ngờ bỏ sót vùng mờ/đổ bóng
+const ADAPTIVE_FALLBACK_MIN_CHARS = 450;
+const ADAPTIVE_FALLBACK_GAIN_RATIO = 1.4;
+const ADAPTIVE_FALLBACK_MIN_GAIN_CHARS = 120;
+
 let cachedVisionClient = null;
 
 function isGoogleVisionEnabled() {
@@ -19,6 +31,30 @@ function isGoogleVisionEnabled() {
 function getConfidenceThreshold() {
   const parsed = Number(process.env.OCR_CONFIDENCE_THRESHOLD);
   return Number.isFinite(parsed) && parsed > 0 && parsed <= 100 ? parsed : 80;
+}
+
+/**
+ * Khởi tạo Tesseract Worker dùng chung cho cả runOcrPipeline và benchmarkOcr.js
+ * nhằm đảm bảo kết quả đo thực nghiệm khớp 100% cấu hình chạy thực tế.
+ */
+async function createOcrWorker() {
+  if (!fs.existsSync(VIE_TRAINEDDATA_PATH)) {
+    throw new Error(
+      'Thiếu tệp dữ liệu ngôn ngữ tiếng Việt (backend/src/assets/tessdata/vie.traineddata).'
+    );
+  }
+
+  const worker = await createWorker('vie', TESSERACT_OEM, {
+    langPath: TESSDATA_DIR,
+    gzip: false,
+    cacheMethod: 'none',
+  });
+
+  if (TESSERACT_PARAMS && Object.keys(TESSERACT_PARAMS).length > 0) {
+    await worker.setParameters(TESSERACT_PARAMS);
+  }
+
+  return worker;
 }
 
 /**
@@ -83,12 +119,6 @@ function normalizeOcrText(rawText) {
  * Chạy trọn bộ chuỗi nhận dạng OCR cho 1 hồ sơ (tải Buffer Cloudinary -> tiền xử lý -> OCR).
  */
 async function runOcrPipeline({ fileUrl, mimeType = '', tenTepGoc = '' }) {
-  if (!fs.existsSync(VIE_TRAINEDDATA_PATH)) {
-    throw new Error(
-      'Thiếu tệp dữ liệu ngôn ngữ tiếng Việt (backend/src/assets/tessdata/vie.traineddata).'
-    );
-  }
-
   const startedAt = Date.now();
   const maxPages = Math.max(1, Number(process.env.OCR_MAX_PAGES) || DEFAULT_MAX_PAGES);
   const confidenceThreshold = getConfidenceThreshold();
@@ -97,11 +127,7 @@ async function runOcrPipeline({ fileUrl, mimeType = '', tenTepGoc = '' }) {
   const { buffer: fileBuffer, contentType } = await downloadFileToBuffer(fileUrl);
   const effectiveMime = mimeType || contentType;
 
-  const tesseractWorker = await createWorker('vie', 1, {
-    langPath: TESSDATA_DIR,
-    gzip: false,
-    cacheMethod: 'none',
-  });
+  const tesseractWorker = await createOcrWorker();
 
   const pageTexts = [];
   let firstPageText = '';
@@ -120,6 +146,31 @@ async function runOcrPipeline({ fileUrl, mimeType = '', tenTepGoc = '' }) {
       let pageText = normalizeOcrText(recognition?.data?.text || '');
       let pageConfidence = Number(recognition?.data?.confidence ?? 0);
       if (!Number.isFinite(pageConfidence)) pageConfidence = 0;
+
+      // EXP-03D: Nếu PSM=3 trả về quá ít chữ (nghi bỏ sót vùng mờ/đổ bóng),
+      // đối chứng nhanh bằng PSM=6 để tránh mất nội dung và tránh độ tin cậy ảo >= 80%.
+      if (pageText.length < ADAPTIVE_FALLBACK_MIN_CHARS) {
+        try {
+          await tesseractWorker.setParameters({ tessedit_pageseg_mode: '6' });
+          const fallbackRec = await tesseractWorker.recognize(buffer);
+          const fallbackText = normalizeOcrText(fallbackRec?.data?.text || '');
+          const fallbackConf = Number(fallbackRec?.data?.confidence ?? 0);
+
+          const minGainThreshold = Math.max(
+            pageText.length * ADAPTIVE_FALLBACK_GAIN_RATIO,
+            pageText.length + ADAPTIVE_FALLBACK_MIN_GAIN_CHARS
+          );
+
+          if (fallbackText.length > minGainThreshold) {
+            pageText = fallbackText;
+            pageConfidence = Number.isFinite(fallbackConf) ? fallbackConf : 0;
+          }
+        } finally {
+          await tesseractWorker.setParameters({
+            tessedit_pageseg_mode: TESSERACT_PARAMS.tessedit_pageseg_mode,
+          });
+        }
+      }
 
       // Nhánh Hybrid dự phòng Google Vision khi độ tin cậy thấp và công tắc được bật
       if (visionEnabled && pageConfidence < confidenceThreshold) {
@@ -171,5 +222,8 @@ async function runOcrPipeline({ fileUrl, mimeType = '', tenTepGoc = '' }) {
 module.exports = {
   TESSDATA_DIR,
   VIE_TRAINEDDATA_PATH,
+  TESSERACT_OEM,
+  TESSERACT_PARAMS,
+  createOcrWorker,
   runOcrPipeline,
 };

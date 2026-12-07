@@ -1,7 +1,16 @@
 node_modules/
 .env
+.env.local
 dist/
 .DS_Store
+package-lock.json
+*.log
 
 uploads/
 backend/uploads/
+backend/keys/
+keys/
+
+# Dữ liệu mẫu kiểm thử, kết quả đo & ảnh bằng chứng (lưu trên Drive chung, không push Git)
+ocr-dataset/
+ocr-reports/

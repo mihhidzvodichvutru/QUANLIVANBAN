@@ -224,6 +224,13 @@ export default function SoHoaPage() {
         continue;
       }
 
+      if (!file.size || file.size === 0) {
+        errors.push(
+          `"${file.name}": Tệp đang bị rỗng (0 byte), không thể số hóa.`
+        );
+        continue;
+      }
+      
       if (file.size > MAX_FILE_SIZE_BYTES) {
         errors.push(
           `"${file.name}": Dung lượng (${formatFileSize(file.size)}) vượt quá giới hạn 15 MB.`
@@ -318,6 +325,16 @@ export default function SoHoaPage() {
       const acceptedCount = Array.isArray(res.data?.data)
         ? res.data.data.length
         : selectedFiles.length;
+      const rejectedFiles = Array.isArray(res.data?.rejectedFiles)
+        ? res.data.rejectedFiles
+        : [];
+
+      // [Nhóm 1B - Hướng A] Nếu có tệp lỗi bị cô lập trong lô 202 -> hiện rõ danh sách lý do tiếng Việt
+      if (rejectedFiles.length > 0) {
+        setSelectionErrors(
+          rejectedFiles.map((item) => `"${item.fileName}": ${item.reason}`)
+        );
+      }
 
       toast.success(
         res.data?.message ||
@@ -340,9 +357,22 @@ export default function SoHoaPage() {
         err,
         'Không thể tải lên tệp vào hàng đợi số hóa. Vui lòng thử lại.'
       );
+      const rejectedFiles = Array.isArray(err?.response?.data?.rejectedFiles)
+        ? err.response.data.rejectedFiles
+        : [];
       const fieldMsg = parsed.fieldErrors?.files;
       const finalMsg = fieldMsg || parsed.message;
-      setUploadError(finalMsg);
+
+      // Nếu toàn bộ lô bị từ chối (400) kèm danh sách tệp lỗi -> hiện vào khung danh sách cho gọn
+      if (rejectedFiles.length > 0) {
+        setSelectionErrors(
+          rejectedFiles.map((item) => `"${item.fileName}": ${item.reason}`)
+        );
+        setUploadError('');
+      } else {
+        setUploadError(finalMsg);
+      }
+
       toast.error(finalMsg);
     } finally {
       if (isMountedRef.current) {

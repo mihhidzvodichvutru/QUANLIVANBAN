@@ -93,6 +93,16 @@ async function preprocessImageBuffer(inputBuffer) {
     throw new Error(`Tệp ảnh bị hỏng hoặc không đúng định dạng hỗ trợ (${err.message}).`);
   }
 }
+/**
+ * Tiền xử lý ảnh bằng Sharp (EXP-01): xoay theo EXIF, giới hạn ảnh quá khổ,
+ * tách kênh đỏ (channel 0) trên ảnh màu để triệt nhiễu con dấu đỏ,
+ * cân bằng sáng tối và làm sắc nét dấu phụ tiếng Việt.
+ * Tuyệt đối không dùng .threshold() cứng để tránh làm rụng dấu nặng/dấu hỏi.
+ */
+
+/**
+
+
 
 /**
  * Bộ sinh tuần tự từng trang ảnh đã tiền xử lý:
